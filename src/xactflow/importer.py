@@ -5,7 +5,7 @@ import sys
 import warnings
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Dict, Type
+from typing import Dict, Tuple, Type
 
 from .library import Library
 
@@ -16,19 +16,25 @@ class Importer(abc.ABC):
     """Base class for a XactFlow importer plugin.
 
     An importer reads a non-IP-XACT source (a design description script, an annotated
-    SystemVerilog file, etc) and adds the IP-XACT documents it describes to a Library with
-    library.add(document, target=True), so that an exporter writes them. The library may already
-    hold documents to look up, e.g. the components a design instantiates, scanned from the CLI's
-    --lib folders.
+    SystemVerilog file, etc) and adds the IP-XACT documents it describes to a Library, with
+    library.add(document, target=True). It writes no file: writing the targets is an exporter's
+    job. The library may already hold documents to look up, e.g. the components a design
+    instantiates, scanned from the CLI's --lib folders.
 
-    A document regenerated from its source, whose previous output is also scanned, is added with
-    replace=True; otherwise it is an SCR 1.1 duplicate VLNV.
+    If the library also holds a previous output of the same source, the regenerated document is
+    added with replace=True; otherwise the two are an SCR 1.1 duplicate VLNV.
+
+    default_exporters is only read by the CLI. It names, by entry point, the exporters that
+    `xactflow <importer> SOURCE` runs in order after import_() to write the targets as IP-XACT
+    XML, e.g. ("component", "design"). It is empty by default, so the CLI writes nothing unless
+    --then is given.
 
     XactFlow ships no importers. Packages register their subclasses under the
     "xactflow.importers" entry point group, and discover_importers() below finds them.
     """
 
     name: str
+    default_exporters: Tuple[str, ...] = ()
 
     @abc.abstractmethod
     def import_(self, source_path: Path, library: Library, **options: object) -> None:

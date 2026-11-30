@@ -44,18 +44,25 @@ Each installed plugin adds its own subcommand (see [Plugins](#plugins)). Both ki
 - an exporter: `xactflow <exporter> file.xml --lib DIR [--config FILE] --output DIR` adds
   `file.xml` to the library as the target to export, links it first if it is a design, and
   passes the library to the exporter;
-- an importer: `xactflow <importer> source --lib DIR` adds what it reads to the library, with
-  `--then <exporter>` to pass that same library straight to an exporter, without an
-  intermediate file:
+- an importer: `xactflow <importer> source --lib DIR --output DIR` adds what it reads to the
+  library, then writes its IP-XACT XML to `--output` with the exporters the importer names in
+  `default_exporters` (see [Plugins](#plugins)). `--then <exporter>` passes that same library to
+  one more exporter afterwards, without an intermediate file:
 
 ```bash
-xactflow sv module.sv --option metadata=module_ipxact.json --then component --output out/
+xactflow sv module.sv --option metadata=module_ipxact.json --output out/
 xactflow archidesc soc.py --lib ip/ --lib bus_definitions/ --then topgen --output out/
 ```
 
 `--option KEY=VALUE` sets a plugin option; `--then-option KEY=VALUE` sets one for the `--then`
-exporter. If that exporter supports none of the importer's documents, the command prints a
-one-line error naming both plugins.
+exporter. The exporters in `default_exporters` take no options, unless `--then` names one of
+them: it then runs once, with the `--then-option` options. `--no-xml` skips them (`--then` still
+runs); with neither, the importer writes nothing. If an exporter supports none of the importer's
+documents, the command prints a one-line error naming both plugins and stops there. A
+`default_exporters` exporter that is not installed is an error before anything is imported.
+
+Since 0.5.0, an importer subcommand writes files by default, to the current directory if no
+`--output` is given: pass `--no-xml` for the previous behaviour.
 
 ## Python
 
@@ -157,7 +164,10 @@ Plugins live in their own packages and are found through
 [entry points](https://packaging.python.org/en/latest/specifications/entry-points/):
 
 - an `xactflow.Importer` (group `xactflow.importers`) reads a non-IP-XACT source and adds
-  the IP-XACT documents it describes to a `Library`, with `target=True`.
+  the IP-XACT documents it describes to a `Library`, with `target=True`. `import_` writes no
+  file; its class attribute `default_exporters`, used by the CLI only, names the exporters
+  (entry point names, run in order) that write those documents as IP-XACT XML. It is empty by
+  default.
 - an `xactflow.Exporter` (group `xactflow.exporters`) writes an output from the targets of a
   `Library`: RTL, documentation, IP-XACT XML... It looks up anything else it needs in the
   library, e.g. with `link(design, library)`. Each exporter says which targets it supports and
@@ -166,6 +176,7 @@ Plugins live in their own packages and are found through
 ```python
 class MyImporter(Importer):
     name = "mine"
+    default_exporters = ("component",)
 
     def import_(self, source_path, library, **options):
         library.add(build_component(source_path), target=True)

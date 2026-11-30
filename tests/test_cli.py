@@ -433,3 +433,186 @@ def test_plugin_name_colliding_with_a_builtin_command_is_skipped(monkeypatch, ca
 
     assert exit_code == 0
     assert "conflicts with an existing xactflow subcommand" in capsys.readouterr().err
+
+
+_export_log: list = []
+
+
+class _ComponentXmlFakeExporter(Exporter):
+    name = "component-xml"
+
+    def export(self, library, output_dir, **options):
+        _export_log.append(("component-xml", output_dir, options))
+
+
+class _DesignXmlFakeExporter(Exporter):
+    name = "design-xml"
+
+    def export(self, library, output_dir, **options):
+        _export_log.append(("design-xml", output_dir, options))
+
+
+class _RecordingFakeExporter(Exporter):
+    name = "recording"
+
+    def export(self, library, output_dir, **options):
+        _export_log.append(("recording", output_dir, options))
+
+
+class _XmlWritingFakeImporter(_FakeImporter):
+    """_FakeImporter, with its IP-XACT XML written by two exporters on the CLI."""
+
+    default_exporters = ("component-xml", "design-xml")
+
+
+@pytest.fixture
+def xml_writing_importer(monkeypatch):
+    monkeypatch.setattr(
+        "xactflow.cli.discover_exporters",
+        lambda: {
+            "component-xml": _ComponentXmlFakeExporter,
+            "design-xml": _DesignXmlFakeExporter,
+            "recording": _RecordingFakeExporter,
+        },
+    )
+    monkeypatch.setattr("xactflow.cli.discover_importers", lambda: {"xml-importer": _XmlWritingFakeImporter})
+    _export_log.clear()
+    _FakeImporter.imported.clear()
+
+
+def test_importer_runs_its_default_exporters_with_no_flag(xml_writing_importer, tmp_path, capsys):
+    exit_code = main(["xml-importer", "generated.sv", "--output", str(tmp_path)])
+
+    assert exit_code == 0
+    # in default_exporters' order, to --output, with no options.
+    assert _export_log == [("component-xml", tmp_path, {}), ("design-xml", tmp_path, {})]
+    assert capsys.readouterr().out == (
+        f"imported 'generated.sv' via 'xml-importer' and exported via 'component-xml', 'design-xml' "
+        f"to {tmp_path}\n"
+    )
+
+
+def test_no_xml_skips_the_default_exporters(xml_writing_importer, capsys):
+    exit_code = main(["xml-importer", "generated.sv", "--no-xml"])
+
+    assert exit_code == 0
+    assert _export_log == []
+    out = capsys.readouterr().out
+    assert out == "imported 'generated.sv' via 'xml-importer': Component 'example.org:ip:generated:1.0'\n"
+
+
+def test_no_xml_still_runs_then(xml_writing_importer, tmp_path, capsys):
+    exit_code = main(
+        ["xml-importer", "generated.sv", "--no-xml", "--then", "recording", "--output", str(tmp_path)]
+    )
+
+    assert exit_code == 0
+    assert _export_log == [("recording", tmp_path, {})]
+    assert "exported via 'recording' to" in capsys.readouterr().out
+
+
+def test_then_naming_a_default_exporter_runs_it_once_with_then_option(xml_writing_importer, tmp_path, capsys):
+    exit_code = main(
+        [
+            "xml-importer",
+            "generated.sv",
+            "--then",
+            "design-xml",
+            "--then-option",
+            "flavor=minimal",
+            "--output",
+            str(tmp_path),
+        ]
+    )
+
+    assert exit_code == 0
+    assert _export_log == [("component-xml", tmp_path, {}), ("design-xml", tmp_path, {"flavor": "minimal"})]
+    assert "exported via 'component-xml', 'design-xml' to" in capsys.readouterr().out
+
+
+def test_then_runs_after_the_default_exporters(xml_writing_importer, tmp_path, capsys):
+    exit_code = main(
+        [
+            "xml-importer",
+            "generated.sv",
+            "--then",
+            "recording",
+            "--then-option",
+            "flavor=minimal",
+            "--output",
+            str(tmp_path),
+        ]
+    )
+
+    assert exit_code == 0
+    # --then-option goes to --then's exporter only.
+    assert _export_log == [
+        ("component-xml", tmp_path, {}),
+        ("design-xml", tmp_path, {}),
+        ("recording", tmp_path, {"flavor": "minimal"}),
+    ]
+    assert "exported via 'component-xml', 'design-xml', 'recording' to" in capsys.readouterr().out
+
+
+def test_a_missing_default_exporter_fails_before_the_import(monkeypatch, capsys):
+    monkeypatch.setattr("xactflow.cli.discover_exporters", lambda: {"component-xml": _ComponentXmlFakeExporter})
+    monkeypatch.setattr("xactflow.cli.discover_importers", lambda: {"xml-importer": _XmlWritingFakeImporter})
+    _export_log.clear()
+    _FakeImporter.imported.clear()
+
+    exit_code = main(["xml-importer", "generated.sv"])
+
+    assert exit_code == 1
+    assert _FakeImporter.imported == []
+    assert _export_log == []
+    assert "'xml-importer' writes its output with 'design-xml', which is not installed" in capsys.readouterr().err
+
+
+def test_a_missing_default_exporter_is_not_needed_with_no_xml(monkeypatch):
+    monkeypatch.setattr("xactflow.cli.discover_exporters", lambda: {})
+    monkeypatch.setattr("xactflow.cli.discover_importers", lambda: {"xml-importer": _XmlWritingFakeImporter})
+    _FakeImporter.imported.clear()
+
+    assert main(["xml-importer", "generated.sv", "--no-xml"]) == 0
+    assert len(_FakeImporter.imported) == 1
+
+
+def test_a_failing_default_exporter_stops_the_others(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(
+        "xactflow.cli.discover_exporters",
+        lambda: {
+            "component-xml": _TypeRejectingFakeExporter,
+            "design-xml": _DesignXmlFakeExporter,
+            "recording": _RecordingFakeExporter,
+        },
+    )
+    monkeypatch.setattr("xactflow.cli.discover_importers", lambda: {"xml-importer": _XmlWritingFakeImporter})
+    _export_log.clear()
+
+    exit_code = main(["xml-importer", "generated.sv", "--then", "recording", "--output", str(tmp_path)])
+
+    assert exit_code == 1
+    assert _export_log == []
+    assert "'component-xml' cannot export the output of 'xml-importer'" in capsys.readouterr().err
+
+
+def test_default_exporters_do_not_run_when_the_import_gives_a_library_error(xml_writing_importer, capsys):
+    # example.org:ip:target_comp:1.0 is already under --lib: an SCR 1.1 duplicate VLNV.
+    exit_code = main(["xml-importer", "target_comp.sv", "--lib", str(FIXTURES / "basic")])
+
+    assert exit_code == 1
+    assert _export_log == []
+    assert "not exporting: the library reported errors" in capsys.readouterr().err
+
+
+def test_an_importer_with_no_default_exporters_exports_nothing(monkeypatch, capsys):
+    monkeypatch.setattr("xactflow.cli.discover_exporters", lambda: {"recording": _RecordingFakeExporter})
+    monkeypatch.setattr("xactflow.cli.discover_importers", lambda: {"fake-importer": _FakeImporter})
+    _export_log.clear()
+
+    exit_code = main(["fake-importer", "generated.sv"])
+
+    assert exit_code == 0
+    assert _export_log == []
+    out = capsys.readouterr().out
+    assert out == "imported 'generated.sv' via 'fake-importer': Component 'example.org:ip:generated:1.0'\n"

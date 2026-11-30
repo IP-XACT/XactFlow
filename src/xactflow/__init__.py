@@ -1,4 +1,4 @@
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from . import SCR
 from .diagnostics import Diagnostic, Severity

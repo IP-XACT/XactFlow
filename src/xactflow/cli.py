@@ -144,38 +144,52 @@ def _cmd_run_importer(args: argparse.Namespace) -> int:
         print("--then-option requires --then to also be given", file=sys.stderr)
         return 1
 
-    # The importer adds its documents to the library read from --lib and --lib-file, and --then
-    # hands that same library to the exporter, in the same process: no serialization, no
-    # intermediate file, and the exporter can look up what the importer's documents refer to.
+    # The importer only adds documents to the library; writing its IP-XACT XML is left to the
+    # exporters it names in default_exporters, so import_() stays free of file output for Python
+    # callers. --then runs after them, once, even if it is also one of them.
+    exporter_names = [] if args.no_xml else list(args.importer_class.default_exporters)
+    if args.then and args.then not in exporter_names:
+        exporter_names.append(args.then)
+    # Default exporters come from the importer, not from argparse's choices=, so one may not be
+    # installed; resolving them all before import_() fails fast instead of after a long import.
+    exporter_classes: Dict[str, Type[Exporter]] = {}
+    for name in exporter_names:
+        if name not in args.available_exporters:
+            print(f"'{args.command}' writes its output with '{name}', which is not installed", file=sys.stderr)
+            return 1
+        exporter_classes[name] = args.available_exporters[name]
+
+    # The importer adds its documents to the library read from --lib and --lib-file, and the
+    # exporters get that same library, in the same process: no serialization, no intermediate
+    # file, and an exporter can look up what the importer's documents refer to.
     library = Library.scan(*args.lib, files=args.lib_file)
     options = dict(args.option or [])
     args.importer_class().import_(Path(args.source), library, **options)
     _print_diagnostics(library.diagnostics)
     if _has_errors(library.diagnostics):
-        if args.then:
+        if exporter_names:
             print("not exporting: the library reported errors", file=sys.stderr)
         return 1
     if next(library.targets(), None) is None:
         print(f"'{args.command}' added no target document to the library", file=sys.stderr)
         return 1
 
-    if not args.then:
+    if not exporter_names:
         print(f"imported '{args.source}' via '{args.command}': {_describe_targets(library)}")
         return 0
 
-    # args.then is validated by argparse (choices=) against the exporters registered as their
-    # own subcommand, so the lookup below always succeeds.
+    # Only --then's exporter takes options: a default exporter is run as the importer's own
+    # output step, with nothing for the user to set unless they also name it with --then.
     then_options = dict(args.then_option or [])
-    then_exporter_class = args.available_exporters[args.then]
-    if not _export(
-        args.then, then_exporter_class, library, args.output, then_options, f"the output of '{args.command}'"
-    ):
-        return 1
+    for name, exporter_class in exporter_classes.items():
+        exporter_options = then_options if name == args.then else {}
+        if not _export(
+            name, exporter_class, library, args.output, exporter_options, f"the output of '{args.command}'"
+        ):
+            return 1
 
-    print(
-        f"imported '{args.source}' via '{args.command}' and exported via '{args.then}' "
-        f"to {args.output}"
-    )
+    exported_via = ", ".join(f"'{name}'" for name in exporter_classes)
+    print(f"imported '{args.source}' via '{args.command}' and exported via {exported_via} to {args.output}")
     return 0
 
 
@@ -250,10 +264,19 @@ def _add_importer_subparser(
 ) -> None:
     parser = subparsers.add_parser(name, help=f"run the '{name}' importer on a non-IP-XACT source file")
     parser.add_argument("source", help="path to the source file to import")
-    _add_lib_arguments(parser, " the importer and --then's exporter can look up")
+    _add_lib_arguments(parser, " the importer and its exporters can look up")
     parser.add_argument(
         "--option", action="append", type=_parse_option, metavar="KEY=VALUE",
         help="an importer-specific option, may be given multiple times",
+    )
+    default_exporters = ", ".join(importer_class.default_exporters) or "none"
+    parser.add_argument(
+        "--no-xml",
+        action="store_true",
+        help=(
+            f"do not run the exporters that write this importer's IP-XACT XML ({default_exporters}); "
+            "--then still runs"
+        ),
     )
     parser.add_argument(
         "--then",
@@ -261,13 +284,16 @@ def _add_importer_subparser(
         choices=sorted(available_exporters),
         metavar="EXPORTER",
         help=(
-            "an installed exporter's registered name; if given, the library this importer added "
-            "to is handed straight to that exporter's export() in the same process, no "
-            "intermediate file involved"
+            "an installed exporter's registered name, run after the IP-XACT XML exporters on the "
+            "library this importer added to, in the same process, no intermediate file involved; "
+            "if it is one of those exporters, it runs once, with --then-option"
         ),
     )
     parser.add_argument(
-        "--output", default=".", metavar="DIR", help="output directory for --then's exporter"
+        "--output",
+        default=".",
+        metavar="DIR",
+        help="output directory for every exporter this command runs, the IP-XACT XML ones and --then's",
     )
     parser.add_argument(
         "--then-option", action="append", type=_parse_option, metavar="KEY=VALUE",
