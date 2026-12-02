@@ -845,3 +845,189 @@ def test_scr_6_22_does_not_compare_initiatives_with_a_port_of_the_containing_com
         "interconnection 'ic0' connects u0/t and external port t through logical port 'TLM', which are not "
         "compatible: kinds simple_socket and tlm_port",
     ]
+
+
+# SCR 6.24: the (sub)ports of an ad hoc connection reference the same number of bits.
+
+
+def _bound(cls, left, right):
+    return cls(left=ipxact.Expression(str(left)), right=ipxact.Expression(str(right)))
+
+
+def _vector_wire(left, right):
+    return ipxact.WirePort(direction=ipxact.Direction.IN, vectors=[_bound(ipxact.Vector, left, right)])
+
+
+def _vector_port(name, left, right, arrays=()):
+    return ipxact.Port(
+        name=name, wire=_vector_wire(left, right), arrays=[_bound(ipxact.ArrayBound, l, r) for l, r in arrays]
+    )
+
+
+def _selected_ref(instance_name, port_name, range_=None, indices=()):
+    reference = _port_ref(instance_name, port_name)
+    reference.part_select = ipxact.PartSelect(
+        range=ipxact.Range(left=ipxact.Expression(str(range_[0])), right=ipxact.Expression(str(range_[1])))
+        if range_
+        else None,
+        indices=[ipxact.Expression(str(i)) for i in indices],
+    )
+    return reference
+
+
+def _scr_6_24(linked):
+    return [d.message for d in linked.diagnostics if d.rule_id == "SCR 6.24"]
+
+
+def test_scr_6_24_accepts_references_of_the_same_width():
+    a = _ported_component("a", _vector_port("byte", 7, 0), _wire_port("bit"), _vector_port("wide", 15, 0))
+    b = _ported_component("b", _vector_port("byte", 15, 8), _wire_port("bit"), _vector_port("nibble", 3, 0))
+
+    linked = _link_ad_hoc(
+        [a, b],
+        _ad_hoc("bytes", _port_ref("u0", "byte"), _port_ref("u1", "byte")),  # [7:0] and [15:8]
+        _ad_hoc("bits", _port_ref("u0", "bit"), _port_ref("u1", "bit")),  # scalars are one bit
+        _ad_hoc("slice", _selected_ref("u0", "wide", range_=(11, 8)), _port_ref("u1", "nibble")),
+    )
+
+    assert _scr_6_24(linked) == []
+
+
+def test_scr_6_24_reports_references_of_different_widths():
+    a = _ported_component("a", _vector_port("byte", 7, 0))
+    b = _ported_component("b", _vector_port("nibble", 3, 0), _wire_port("bit"))
+
+    linked = _link_ad_hoc(
+        [a, b], _ad_hoc("c0", _port_ref("u0", "byte"), _port_ref("u1", "nibble"), _port_ref("u1", "bit"))
+    )
+
+    assert _scr_6_24(linked) == [
+        "adHocConnection 'c0' references different numbers of bits: u0/byte (8 bits), u1/nibble (4 bits), u1/bit (1 bit)"
+    ]
+    assert [d.location for d in linked.diagnostics if d.rule_id == "SCR 6.24"] == [f"{TOP_DESIGN}/c0"]
+
+
+def test_scr_6_24_uses_the_configured_parameter_values_of_an_instance():
+    width = ipxact.Parameter(name="WIDTH", value=ipxact.Expression("8"), parameter_id="WIDTH_ID", type="int")
+    fifo = _ported_component("fifo", _vector_port("data", "WIDTH_ID-1", 0), parameters=[width])
+    source = _ported_component("source", _vector_port("data", 3, 0))
+    configured = ipxact.ComponentInstance(
+        instance_name="configured",
+        component_ref=ipxact.VLNVRef(
+            fifo.vlnv.vendor,
+            fifo.vlnv.library,
+            fifo.vlnv.name,
+            fifo.vlnv.version,
+            config_element_values={"WIDTH_ID": ipxact.Expression("4")},
+        ),
+    )
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[configured, _instance("default", fifo.vlnv), _instance("source", source.vlnv)],
+        ad_hoc_connections=[
+            _ad_hoc("to_configured", _port_ref("source", "data"), _port_ref("configured", "data")),
+            _ad_hoc("to_default", _port_ref("source", "data"), _port_ref("default", "data")),
+        ],
+    )
+
+    linked = link(design, _make_library(fifo, source))
+
+    assert _scr_6_24(linked) == [
+        "adHocConnection 'to_default' references different numbers of bits: source/data (4 bits), default/data (8 bits)"
+    ]
+
+
+def test_scr_6_24_counts_packed_structs_unions_and_arrays():
+    def member(name, left, right):
+        return ipxact.SubPort(name=name, wire=_vector_wire(left, right))
+
+    struct = _structured_port("s", sub_ports=[member("a", 3, 0), member("b", 0, 0)])  # 5 bits
+    struct.structured.vectors = [_bound(ipxact.Vector, 1, 0)]  # two of them: 10 bits
+    union = _structured_port("u", struct_type="union", sub_ports=[member("a", 3, 0), member("b", 1, 0)])  # 4 bits
+    a = _ported_component("a", struct, union, _vector_port("arr", 7, 0, arrays=[(0, 1)]))  # 2 x 8 bits
+    b = _ported_component("b", _vector_port("ten", 9, 0), _vector_port("four", 3, 0), _vector_port("byte", 7, 0))
+
+    linked = _link_ad_hoc(
+        [a, b],
+        _ad_hoc("struct", _port_ref("u0", "s"), _port_ref("u1", "ten")),
+        _ad_hoc("union", _port_ref("u0", "u"), _port_ref("u1", "four")),
+        _ad_hoc("member", _port_ref("u0", "s", "a"), _port_ref("u1", "four")),
+        # an index picks one array element; the vector is left.
+        _ad_hoc("element", _selected_ref("u0", "arr", indices=[1]), _port_ref("u1", "byte")),
+        _ad_hoc("whole_array", _port_ref("u0", "arr"), _port_ref("u1", "byte")),
+    )
+
+    assert _scr_6_24(linked) == [
+        "adHocConnection 'whole_array' references different numbers of bits: u0/arr (16 bits), u1/byte (8 bits)"
+    ]
+
+
+def test_scr_6_24_leaves_out_references_of_unknown_width_or_not_covered():
+    a = _ported_component(
+        "a",
+        _structured_port("named_only"),  # packed, but its subPorts are not described
+        _structured_port("unpacked", packed=False),
+        _vector_port("unresolved", "NO_SUCH_ID", 0),
+        _trans_port("t"),
+    )
+    b = _ported_component("b", _vector_port("byte", 7, 0))
+
+    linked = _link_ad_hoc(
+        [a, b],
+        *[_ad_hoc(name, _port_ref("u0", name), _port_ref("u1", "byte")) for name in ("named_only", "unpacked", "unresolved", "t")],
+    )
+
+    assert _scr_6_24(linked) == []
+
+
+def test_scr_6_24_checks_an_external_port_reference():
+    top = _ported_component("top", _vector_port("data", 7, 0), design=TOP_DESIGN)
+    a = _ported_component("a", _vector_port("data", 3, 0))
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv)],
+        ad_hoc_connections=[_ad_hoc("c0", _port_ref("u0", "data"), ipxact.ExternalPortReference(port_ref="data"))],
+    )
+
+    assert _scr_6_24(link(design, _make_library(top, a))) == [
+        "adHocConnection 'c0' references different numbers of bits: u0/data (4 bits), external port data (8 bits)"
+    ]
+
+
+def test_scr_6_22_uses_the_configured_parameter_values_of_an_instance():
+    # Annex B (B.2): rules use the configured values, not the XML element values.
+    width = ipxact.Parameter(name="WIDTH", value=ipxact.Expression("32"), parameter_id="WIDTH_ID", type="int")
+    target = _ported_component("target", _trans_port("t", I.PROVIDES, bus_width=ipxact.Expression("WIDTH_ID")), parameters=[width])
+    initiator = _ported_component("initiator", _trans_port("t", I.REQUIRES, bus_width=ipxact.Expression("64")))
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[
+            ipxact.ComponentInstance(
+                instance_name="u0",
+                component_ref=ipxact.VLNVRef(
+                    target.vlnv.vendor,
+                    target.vlnv.library,
+                    target.vlnv.name,
+                    target.vlnv.version,
+                    config_element_values={"WIDTH_ID": ipxact.Expression("64")},
+                ),
+            ),
+            _instance("u1", initiator.vlnv),
+        ],
+        ad_hoc_connections=[_ad_hoc("c0", _port_ref("u0", "t"), _port_ref("u1", "t"))],
+    )
+
+    assert _scr_6_22(link(design, _make_library(target, initiator))) == []
+
+
+def test_ports_tied_by_an_ad_hoc_connection_are_not_compared():
+    # each port is tied to the value on its own (7.5.2 b), as in Accellera's Leon2 example.
+    a = _ported_component("a", _vector_port("byte", 7, 0), _structured_port("s", packed=False))
+    b = _ported_component("b", _wire_port("bit"))
+    tied = _ad_hoc("logic_zero", _port_ref("u0", "byte"), _port_ref("u0", "s"), _port_ref("u1", "bit"))
+    tied.tied_value = ipxact.Expression("0")
+
+    linked = _link_ad_hoc([a, b], tied)
+
+    assert _scr_6_24(linked) == []
+    assert _scr_6_50(linked) == []

@@ -1,13 +1,14 @@
 """IEEE 1685-2022 Annex B, Table B.6: Ports (59 rules, SCR 6.1-6.59).
 
-SCR 6.22 and 6.50, exercised by link.resolver, and SCR 6.57 to 6.59 are implemented. Every other
-rule in this table is registered via stub() so it is tracked and discoverable through
+SCR 6.22, 6.24 and 6.50, exercised by link.resolver, and SCR 6.57 to 6.59 are implemented. Every
+other rule in this table is registered via stub() so it is tracked and discoverable through
 SCR.all_rules(), with no check logic yet.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import prod
 from itertools import combinations, product
 from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -31,7 +32,13 @@ class _ConnectedPort:
     wire: Optional[ipxact.WirePort]
     structured: Optional[ipxact.StructuredPort]
     transactional: Optional[ipxact.TransactionalPort]
-    parameters: List[ipxact.Parameter]  # what its expressions may reference
+    arrays: List[ipxact.ArrayBound]
+    # The partSelect applied to the (sub)port; None selects all of it. selection_known is False
+    # when the reference selects in a way the width rules do not follow, e.g. on a subPort that
+    # is not the last one (see SCR 6.56).
+    part_select: Optional[ipxact.PartSelect]
+    selection_known: bool
+    parameters: List[ipxact.Parameter]  # what its expressions may reference, with configured values
 
 
 @dataclass
@@ -45,26 +52,60 @@ class _Connection:
     location: str
 
 
+def _configured_parameters(linked: "LinkedDesign", instance_name: Optional[str]) -> List[ipxact.Parameter]:
+    """The parameters of the component of instance_name, or of the component containing the design
+    if None, with the values the instance's configurableElementValues give them: Annex B (B.2)
+    uses "the configured values (not the XML element values)". A configured value is an expression
+    in the design's scope, so it is evaluated there, and kept as written if it does not evaluate.
+    The component containing the design is configured one level up, so its own values are used.
+    """
+    if instance_name is None:
+        return list(linked.component.parameters) if linked.component is not None else []
+    instance = linked.instances[instance_name]
+    configured = instance.source.component_ref.config_element_values
+    outer = list(linked.design.parameters) + (list(linked.component.parameters) if linked.component else [])
+    parameters = []
+    for parameter in instance.component.parameters:
+        expression = configured.get(parameter.parameter_id) if parameter.parameter_id else None
+        if expression is not None:
+            try:
+                expression = ipxact.Expression(str(evaluate(expression, parameter_resolver(outer))))
+            except ExpressionError:
+                pass
+            parameter = replace(parameter, value=expression)
+        parameters.append(parameter)
+    return parameters
+
+
 def _connected_port(
-    component: ipxact.Component,
+    component_parameters: List[ipxact.Parameter],
     port: ipxact.Port,
     sub_port_refs: Sequence[ipxact.SubPortReference],
+    part_select: Optional[ipxact.PartSelect],
     instance_name: Optional[str],
 ) -> Optional[_ConnectedPort]:
     """The (sub)port that `port` and its subPortReference path name, or None if the path does not
     resolve, which is left to the rules about references. instance_name is None for a port of the
     component containing the design.
+
+    A partSelect applies to the last (sub)port of the path (SCR 6.56): the reference's own, or that
+    of the last subPortReference, but not both.
     """
-    wire, structured = port.wire, port.structured
+    wire, structured, arrays = port.wire, port.structured, port.arrays
     path = [port.name]
-    for reference in sub_port_refs:
+    selection_known = True
+    for i, reference in enumerate(sub_port_refs):
         sub_port = next(
             (s for s in (structured.sub_ports if structured else []) if s.name == reference.sub_port_ref), None
         )
         if sub_port is None:
             return None
-        wire, structured = sub_port.wire, sub_port.structured
+        wire, structured, arrays = sub_port.wire, sub_port.structured, sub_port.arrays
         path.append(sub_port.name)
+        if reference.part_select is not None:
+            if i < len(sub_port_refs) - 1 or part_select is not None:
+                selection_known = False
+            part_select = reference.part_select
     owner = "external port " if instance_name is None else f"{instance_name}/"
     return _ConnectedPort(
         f"{owner}{'.'.join(path)}",
@@ -72,7 +113,10 @@ def _connected_port(
         wire,
         structured,
         port.transactional if not sub_port_refs else None,
-        list(component.parameters) + list(port.parameters),
+        arrays,
+        part_select,
+        selection_known,
+        component_parameters + list(port.parameters),
     )
 
 
@@ -95,42 +139,65 @@ def _interconnection_ends(
 
 
 def _mapped_ports(
-    instance_name: Optional[str], component: ipxact.Component, port_maps: List[ipxact.PortMap]
+    linked: "LinkedDesign", instance_name: Optional[str], component: ipxact.Component, port_maps: List[ipxact.PortMap]
 ) -> Dict[str, List[_ConnectedPort]]:
     """The (sub)ports each logical port is mapped to, keyed by logical port name. An informative
     port map makes no connection (6.7.3.2 d), so it is left out.
     """
     ports = _ports_by_name(component)
+    parameters = _configured_parameters(linked, instance_name)
     mapped: Dict[str, List[_ConnectedPort]] = {}
     for port_map in port_maps:
         if port_map.is_informative or port_map.physical_port is None:
             continue
         port = ports.get(port_map.physical_port)
-        connected = _connected_port(component, port, port_map.sub_port_refs, instance_name) if port else None
+        connected = (
+            _connected_port(parameters, port, port_map.sub_port_refs, port_map.part_select, instance_name)
+            if port
+            else None
+        )
         if connected is not None:
             mapped.setdefault(port_map.logical_port, []).append(connected)
     return mapped
 
 
-def _connections(linked: "LinkedDesign") -> Iterator[_Connection]:
-    """Every two (sub)ports connected together. All the (sub)ports of an adHocConnection are.
-    Through an interconnection, following 7.5.5 Rule A, a (sub)port mapped to a logical port is
-    connected to the (sub)port the other interface maps to that same logical port. Only port maps
-    of abstractionTypes referencing the same abstraction definition are compared, so as not to
-    pair logical ports of unrelated abstractions. A reference that does not resolve is left out.
-    """
+def _ad_hoc_ports(linked: "LinkedDesign") -> Iterator[Tuple[ipxact.AdHocConnection, List[_ConnectedPort]]]:
+    """Each adHocConnection with the (sub)ports it references. A reference that does not resolve
+    is left out."""
     for ad_hoc in linked.design.ad_hoc_connections:
         ports = [
-            _connected_port(r.instance.component, r.port, r.source.sub_port_refs, r.instance.instance_name)
+            _connected_port(
+                _configured_parameters(linked, r.instance.instance_name),
+                r.port,
+                r.source.sub_port_refs,
+                r.source.part_select,
+                r.instance.instance_name,
+            )
             for r in linked.ad_hoc_connections.get(ad_hoc.name, [])
         ]
         if linked.component is not None:
             ports += [
-                _connected_port(linked.component, r.port, r.source.sub_port_refs, None)
+                _connected_port(
+                    _configured_parameters(linked, None), r.port, r.source.sub_port_refs, r.source.part_select, None
+                )
                 for r in linked.ad_hoc_external_ports.get(ad_hoc.name, [])
             ]
-        resolved = [port for port in ports if port is not None]
-        for a, b in combinations(resolved, 2):
+        yield ad_hoc, [port for port in ports if port is not None]
+
+
+def _connections(linked: "LinkedDesign") -> Iterator[_Connection]:
+    """Every two (sub)ports connected together. All the (sub)ports of an adHocConnection are,
+    unless it has a tiedValue: then each port is tied to that value on its own (7.5.2 b), e.g. the
+    11-bit and 1-bit ports Accellera's Leon2 example ties to 0 in one connection. Through an
+    interconnection, following 7.5.5 Rule A, a (sub)port mapped to a logical port is
+    connected to the (sub)port the other interface maps to that same logical port. Only port maps
+    of abstractionTypes referencing the same abstraction definition are compared, so as not to
+    pair logical ports of unrelated abstractions. A reference that does not resolve is left out.
+    """
+    for ad_hoc, ports in _ad_hoc_ports(linked):
+        if ad_hoc.tied_value is not None:
+            continue
+        for a, b in combinations(ports, 2):
             yield _Connection(a, b, f"adHocConnection '{ad_hoc.name}'", "", f"{linked.vlnv}/{ad_hoc.name}")
 
     for interconnection in linked.interconnections:
@@ -144,8 +211,9 @@ def _connections(linked: "LinkedDesign") -> Iterator[_Connection]:
             ):
                 if abstraction_a.abstraction_ref.vlnv != abstraction_b.abstraction_ref.vlnv:
                     continue
-                mapped_b = _mapped_ports(instance_b, component_b, abstraction_b.port_maps)
-                for logical_port, ports_a in _mapped_ports(instance_a, component_a, abstraction_a.port_maps).items():
+                mapped_b = _mapped_ports(linked, instance_b, component_b, abstraction_b.port_maps)
+                mapped_a = _mapped_ports(linked, instance_a, component_a, abstraction_a.port_maps)
+                for logical_port, ports_a in mapped_a.items():
                     for a, b in product(ports_a, mapped_b.get(logical_port, [])):
                         if (a.label, b.label, logical_port) in seen:
                             continue
@@ -216,6 +284,89 @@ def _incompatibility(a: _ConnectedPort, b: _ConnectedPort) -> Optional[str]:
             return None
         return ": their typeName, typeDefinition or typeParameters differ"
     return ""
+
+
+def _integer(expression: ipxact.Expression, parameters: List[ipxact.Parameter]) -> Optional[int]:
+    try:
+        value = evaluate(expression, parameter_resolver(parameters))
+    except ExpressionError:
+        return None
+    return int(value) if float(value).is_integer() else None
+
+
+def _sizes(
+    bounds: Sequence[Union[ipxact.ArrayBound, ipxact.Vector, ipxact.Range]], parameters: List[ipxact.Parameter]
+) -> Optional[List[int]]:
+    sizes = []
+    for bound in bounds:
+        left, right = _integer(bound.left, parameters), _integer(bound.right, parameters)
+        if left is None or right is None:
+            return None
+        sizes.append(abs(left - right) + 1)
+    return sizes
+
+
+def _shape(
+    wire: Optional[ipxact.WirePort],
+    structured: Optional[ipxact.StructuredPort],
+    arrays: Sequence[ipxact.ArrayBound],
+    parameters: List[ipxact.Parameter],
+) -> Optional[Tuple[List[int], int]]:
+    """The dimensions of a wire or packed structured (sub)port, arrays then vectors as B.1.7 a)
+    orders them, and the number of bits of one element; None if they are not known.
+    """
+    if wire is not None:
+        vectors: Sequence[ipxact.Vector] = wire.vectors
+        element: Optional[int] = 1
+    elif structured is not None and structured.packed:
+        vectors, element = structured.vectors, _content_bits(structured, parameters)
+    else:
+        return None
+    dimensions = _sizes(list(arrays) + list(vectors), parameters)
+    if dimensions is None or element is None:
+        return None
+    return dimensions, element
+
+
+def _content_bits(structured: ipxact.StructuredPort, parameters: List[ipxact.Parameter]) -> Optional[int]:
+    """The bits of one element of a packed struct or union: the sum, or the widest, of its subPorts.
+    Unknown without subPorts, e.g. a port whose type is only named by its structPortTypeDef, and
+    for an interface, which cannot be packed (SCR 6.59).
+    """
+    if structured.struct_type == "interface" or not structured.sub_ports:
+        return None
+    members = []
+    for sub_port in structured.sub_ports:
+        shape = _shape(sub_port.wire, sub_port.structured, sub_port.arrays, parameters)
+        if shape is None:
+            return None
+        members.append(prod(shape[0]) * shape[1])
+    return max(members) if structured.struct_type == "union" else sum(members)
+
+
+def _bit_count(port: _ConnectedPort) -> Optional[int]:
+    """The number of bits the reference to `port` selects, or None if it is not known. Without a
+    partSelect, all of the (sub)port, as SCR 6.24 says. A partSelect's indices each pick one
+    element of a dimension, arrays first, and its range then selects consecutive elements of the
+    next dimension, or bits when no dimension is left (C.22.2).
+    """
+    shape = _shape(port.wire, port.structured, port.arrays, port.parameters) if port.selection_known else None
+    if shape is None:
+        return None
+    dimensions, element = shape
+    if port.part_select is None:
+        return prod(dimensions) * element
+    if len(port.part_select.indices) > len(dimensions):
+        return None  # SCR 6.55's to report
+    remaining = dimensions[len(port.part_select.indices):]
+    if port.part_select.range is None:
+        return prod(remaining) * element
+    selected = _sizes([port.part_select.range], port.parameters)
+    if selected is None:
+        return None
+    if not remaining:
+        return selected[0]
+    return selected[0] * prod(remaining[1:]) * element
 
 
 _SOCKETS = frozenset({"simple_socket", "multi_socket", "tlm_socket"})
@@ -671,7 +822,7 @@ stub(
     description="A wire port with a direction of out shall not have a driver element.",
 )
 
-stub(
+@rule(
     id="SCR 6.24",
     table="B.6",
     name="AdHocPortWidthsMatch",
@@ -684,6 +835,35 @@ stub(
         "definition is presumed."
     ),
 )
+def _check_ad_hoc_port_widths_match(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Widths are computed with each instance's configured parameter values. A reference whose
+    width is not known is left out: an expression that does not evaluate, a packed structured port
+    without subPorts, or a partSelect on a subPort that is not the last of the path (SCR 6.56).
+    The ports of an adHocConnection with a tiedValue are each tied to it on their own (7.5.2 b),
+    not connected together, so they are not compared.
+    """
+    for ad_hoc, ports in _ad_hoc_ports(linked):
+        if ad_hoc.tied_value is not None:
+            continue
+        widths = []
+        for port in ports:
+            if port.transactional is not None or (port.structured is not None and not port.structured.packed):
+                continue
+            bits = _bit_count(port)
+            if bits is not None:
+                widths.append((port, bits))
+        if len({bits for _, bits in widths}) > 1:
+            yield Diagnostic(
+                message=(
+                    f"adHocConnection '{ad_hoc.name}' references different numbers of bits: "
+                    + ", ".join(f"{port.label} ({bits} bit{'' if bits == 1 else 's'})" for port, bits in widths)
+                ),
+                severity=Severity.ERROR,
+                location=f"{linked.vlnv}/{ad_hoc.name}",
+                rule_id="SCR 6.24",
+                rule_name="AdHocPortWidthsMatch",
+            )
+
 
 stub(
     id="SCR 6.25",
