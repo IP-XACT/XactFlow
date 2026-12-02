@@ -1031,3 +1031,287 @@ def test_ports_tied_by_an_ad_hoc_connection_are_not_compared():
 
     assert _scr_6_24(linked) == []
     assert _scr_6_50(linked) == []
+
+
+# SCR 6.5 to 6.8: port maps against the abstraction definition.
+
+M = ipxact.InterfaceMode
+D = ipxact.Direction
+
+
+def _on(direction=None, presence=ipxact.Presence.OPTIONAL):
+    return ipxact.WireModeConstraints(presence=presence, direction=direction)
+
+
+def _logical(name, on_initiator=None, on_target=None, on_system=()):
+    return ipxact.AbstractionPort(
+        logical_name=name,
+        wire=ipxact.WireAbstractionPort(
+            on_initiator=on_initiator,
+            on_target=on_target,
+            on_system=[ipxact.WireSystemConstraints(group=group, constraints=c) for group, c in on_system],
+        ),
+    )
+
+
+def _abstraction(*logical_ports):
+    return ipxact.AbstractionDefinition(vlnv=ABS_A, bus_type=_vlnv_ref(BUS_A), ports=list(logical_ports))
+
+
+def _directed_port(name, direction, all_logical_directions_allowed=False):
+    return ipxact.Port(
+        name=name,
+        wire=ipxact.WirePort(direction=direction, all_logical_directions_allowed=all_logical_directions_allowed),
+    )
+
+
+def _link_components(*components, documents=()):
+    """Links a design instantiating each component once, as u0, u1, ..., with no connection."""
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN, component_instances=[_instance(f"u{i}", c.vlnv) for i, c in enumerate(components)]
+    )
+    return link(design, _make_library(*components, *documents))
+
+
+def _rules(linked, *rule_ids):
+    return [(d.rule_id, d.message) for d in linked.diagnostics if d.rule_id in rule_ids]
+
+
+DIRECTION_RULES = ("SCR 6.5", "SCR 6.6", "SCR 6.7")
+DIRECTIONS = _abstraction(
+    _logical("DIN", on_initiator=_on("in"), on_target=_on("out")),
+    _logical("DOUT", on_initiator=_on("out"), on_target=_on("in")),
+    _logical("BIDIR", on_initiator=_on("inout"), on_target=_on("inout")),
+    _logical("FREE", on_initiator=_on(), on_target=_on()),  # no direction: no constraint
+)
+
+
+def test_scr_6_5_to_6_7_accept_the_allowed_directions():
+    a = _ported_component(
+        "a",
+        _directed_port("i", D.IN),
+        _directed_port("o", D.OUT),
+        _directed_port("io", D.INOUT),
+        _directed_port("ph", D.PHANTOM),
+        _directed_port("any", D.IN, all_logical_directions_allowed=True),
+        bus_interfaces=[
+            _mapped_bus_interface(
+                "bif", M.INITIATOR, ("DIN", "i"), ("DIN", "io"), ("DOUT", "o"), ("DOUT", "ph"), ("BIDIR", "io"),
+                ("BIDIR", "any"), ("FREE", "i"), ("FREE", "o"),
+            )
+        ],
+    )
+
+    assert _rules(_link_components(a, documents=[DIRECTIONS]), *DIRECTION_RULES) == []
+
+
+def test_scr_6_5_to_6_7_report_a_port_of_another_direction():
+    a = _ported_component(
+        "a",
+        _directed_port("i", D.IN),
+        _directed_port("o", D.OUT),
+        bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR, ("DIN", "o"), ("DOUT", "i"), ("BIDIR", "o"))],
+    )
+
+    linked = _link_components(a, documents=[DIRECTIONS])
+
+    assert _rules(linked, *DIRECTION_RULES) == [
+        (
+            "SCR 6.5",
+            f"busInterface 'bif' (initiator) maps logical port 'DIN' to port 'o', whose direction is out: "
+            f"abstraction definition {ABS_A} gives 'DIN' direction in, so the port shall be in, inout or "
+            f"phantom, or a wire with allLogicalDirectionsAllowed",
+        ),
+        (
+            "SCR 6.6",
+            f"busInterface 'bif' (initiator) maps logical port 'DOUT' to port 'i', whose direction is in: "
+            f"abstraction definition {ABS_A} gives 'DOUT' direction out, so the port shall be out, inout or "
+            f"phantom, or a wire with allLogicalDirectionsAllowed",
+        ),
+        (
+            "SCR 6.7",
+            f"busInterface 'bif' (initiator) maps logical port 'BIDIR' to port 'o', whose direction is out: "
+            f"abstraction definition {ABS_A} gives 'BIDIR' direction inout, so the port shall be inout or "
+            f"phantom, or a wire with allLogicalDirectionsAllowed",
+        ),
+    ]
+    assert {d.location for d in linked.diagnostics if d.rule_id in DIRECTION_RULES} == {f"{a.vlnv}/bif"}
+
+
+def test_scr_6_5_reverses_the_direction_of_a_mirrored_interface():
+    # DIN is in on a target, so out on a mirroredTarget.
+    a = _ported_component(
+        "a",
+        _directed_port("i", D.IN),
+        _directed_port("o", D.OUT),
+        bus_interfaces=[
+            _mapped_bus_interface("good", M.MIRRORED_TARGET, ("DOUT", "o")),
+            _mapped_bus_interface("bad", M.MIRRORED_TARGET, ("DOUT", "i")),
+        ],
+    )
+
+    assert _rules(_link_components(a, documents=[DIRECTIONS]), *DIRECTION_RULES) == [
+        (
+            "SCR 6.5",
+            f"busInterface 'bad' (mirroredTarget) maps logical port 'DOUT' to port 'i', whose direction is in: "
+            f"abstraction definition {ABS_A} gives 'DOUT' direction in, reversed to out as the interface is "
+            f"mirrored, so the port shall be out, inout or phantom, or a wire with allLogicalDirectionsAllowed",
+        )
+    ]
+
+
+def test_scr_6_5_looks_up_the_on_system_element_of_the_interface_group():
+    abstraction = _abstraction(_logical("CLK", on_system=[("clock", _on("in")), ("other", _on("out"))]))
+    clock = _mapped_bus_interface("clock", M.SYSTEM, ("CLK", "o"))
+    clock.system = ipxact.SystemInterface(group="clock")
+    other = _mapped_bus_interface("other", M.SYSTEM, ("CLK", "o"))
+    other.system = ipxact.SystemInterface(group="other")
+    a = _ported_component("a", _directed_port("o", D.OUT), bus_interfaces=[clock, other])
+
+    assert [r for r, _ in _rules(_link_components(a, documents=[abstraction]), *DIRECTION_RULES)] == ["SCR 6.5"]
+
+
+def test_scr_6_5_checks_the_containing_component_and_each_component_once():
+    a = _ported_component(
+        "a", _directed_port("o", D.OUT), bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR, ("DIN", "o"))]
+    )
+    top = _ported_component(
+        "top",
+        _directed_port("o", D.OUT),
+        bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR, ("DIN", "o"))],
+        design=TOP_DESIGN,
+    )
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN, component_instances=[_instance("u0", a.vlnv), _instance("u1", a.vlnv)]
+    )
+
+    linked = link(design, _make_library(top, a, DIRECTIONS))
+
+    assert [d.location for d in linked.diagnostics if d.rule_id == "SCR 6.5"] == [f"{a.vlnv}/bif", f"{top.vlnv}/bif"]
+
+
+REQUIRED = _abstraction(
+    _logical("ADDR", on_initiator=_on("out", ipxact.Presence.REQUIRED), on_target=_on("in")),
+    _logical("DATA", on_initiator=_on("out", ipxact.Presence.REQUIRED), on_target=_on("in")),
+    _logical("OPT", on_initiator=_on("out")),
+)
+
+
+def test_scr_6_8_reports_required_logical_ports_missing_from_a_port_map():
+    a = _ported_component(
+        "a",
+        _directed_port("o", D.OUT),
+        bus_interfaces=[
+            _mapped_bus_interface("partial", M.INITIATOR, ("OPT", "o")),
+            _mapped_bus_interface("mirrored", M.MIRRORED_INITIATOR, ("ADDR", "o")),  # looked up as initiator
+            _mapped_bus_interface("complete", M.INITIATOR, ("ADDR", "o"), ("DATA", "o")),
+            _mapped_bus_interface("target", M.TARGET, ("OPT", "o")),  # required on initiators only
+            _mapped_bus_interface("no_map", M.INITIATOR),  # port maps are optional
+        ],
+    )
+    monitor = _mapped_bus_interface("monitor", M.MONITOR, ("OPT", "o"))
+    monitor.monitor = ipxact.MonitorInterface(interface_mode=M.INITIATOR)
+    a.bus_interfaces.append(monitor)  # presence does not apply to monitors
+
+    linked = _link_components(a, documents=[REQUIRED])
+
+    assert _rules(linked, "SCR 6.8") == [
+        (
+            "SCR 6.8",
+            f"busInterface 'partial' (initiator) has a port map for abstraction definition {ABS_A}, but does "
+            f"not map its required logical ports 'ADDR', 'DATA'",
+        ),
+        (
+            "SCR 6.8",
+            f"busInterface 'mirrored' (mirroredInitiator) has a port map for abstraction definition {ABS_A}, "
+            f"but does not map its required logical port 'DATA'",
+        ),
+    ]
+
+
+# SCR 6.9: one driver per port connection equivalence class.
+
+
+def _scr_6_9(linked):
+    return [d.message for d in linked.diagnostics if d.rule_id == "SCR 6.9"]
+
+
+def test_scr_6_9_accepts_one_driver():
+    a = _ported_component("a", _directed_port("o", D.OUT))
+    b = _ported_component("b", _directed_port("i", D.IN), _directed_port("io", D.INOUT))
+    c = _ported_component("c", _directed_port("i", D.IN))
+
+    linked = _link_ad_hoc(
+        [a, b, c],
+        _ad_hoc("c0", _port_ref("u0", "o"), _port_ref("u1", "i")),
+        _ad_hoc("c1", _port_ref("u1", "i"), _port_ref("u2", "i"), _port_ref("u1", "io")),
+    )
+
+    assert _scr_6_9(linked) == []
+
+
+def test_scr_6_9_reports_two_drivers_in_one_class():
+    # u0/o and u2/o only meet through u1/i, over two ad hoc connections.
+    a = _ported_component("a", _directed_port("o", D.OUT))
+    b = _ported_component("b", _directed_port("i", D.IN))
+
+    linked = _link_ad_hoc(
+        [a, b, a],
+        _ad_hoc("c0", _port_ref("u0", "o"), _port_ref("u1", "i")),
+        _ad_hoc("c1", _port_ref("u1", "i"), _port_ref("u2", "o")),
+    )
+
+    assert _scr_6_9(linked) == [
+        "2 ports drive one port connection equivalence class: u0/o (out), u2/o (out); the class holds u0/o, "
+        "u1/i, u2/o"
+    ]
+    assert [d.location for d in linked.diagnostics if d.rule_id == "SCR 6.9"] == [str(TOP_DESIGN)]
+
+
+def test_scr_6_9_follows_port_maps_and_interconnections():
+    a = _ported_component(
+        "a", _directed_port("o", D.OUT), bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR, ("D", "o"))]
+    )
+    b = _ported_component(
+        "b", _directed_port("o", D.OUT), bus_interfaces=[_mapped_bus_interface("bif", M.TARGET, ("D", "o"))]
+    )
+
+    assert _scr_6_9(_link_interconnection(a, b)) == [
+        "2 ports drive one port connection equivalence class: u0/o (out), u1/o (out); the class holds u0/o, u1/o"
+    ]
+
+
+def test_scr_6_9_ignores_analog_ports_and_partial_references():
+    analog = _directed_port("o", D.OUT)
+    analog.wire.signal_type_defs = [ipxact.SignalTypeDef(signal_type="continuous-conservative")]
+    a = _ported_component("a", analog)
+    b = _ported_component("b", _directed_port("o", D.OUT), _vector_port("bus", 7, 0))
+    b.model.ports[1].wire.direction = D.OUT
+
+    linked = _link_ad_hoc(
+        [a, b, b],
+        _ad_hoc("analog", _port_ref("u0", "o"), _port_ref("u1", "o")),
+        # each drives half of the bus: not one class bit by bit
+        _ad_hoc("low", _selected_ref("u1", "bus", range_=(3, 0)), _selected_ref("u2", "bus", range_=(3, 0))),
+    )
+
+    assert _scr_6_9(linked) == []
+
+
+def test_scr_6_9_sees_the_ports_of_the_containing_component_from_inside():
+    # An external in port drives the design; an external out port is driven by it.
+    a = _ported_component("a", _directed_port("o", D.OUT))
+    top = _ported_component("top", _directed_port("in", D.IN), _directed_port("out", D.OUT), design=TOP_DESIGN)
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv), _instance("u1", a.vlnv)],
+        ad_hoc_connections=[
+            _ad_hoc("exported", _port_ref("u0", "o"), ipxact.ExternalPortReference(port_ref="out")),
+            _ad_hoc("conflict", _port_ref("u1", "o"), ipxact.ExternalPortReference(port_ref="in")),
+        ],
+    )
+
+    assert _scr_6_9(link(design, _make_library(top, a))) == [
+        "2 ports drive one port connection equivalence class: u1/o (out), external port in (in, driven from "
+        "outside the design); the class holds u1/o, external port in"
+    ]

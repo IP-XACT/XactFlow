@@ -1,8 +1,8 @@
 """IEEE 1685-2022 Annex B, Table B.6: Ports (59 rules, SCR 6.1-6.59).
 
-SCR 6.22, 6.24 and 6.50, exercised by link.resolver, and SCR 6.57 to 6.59 are implemented. Every
-other rule in this table is registered via stub() so it is tracked and discoverable through
-SCR.all_rules(), with no check logic yet.
+SCR 6.5 to 6.9, 6.22, 6.24 and 6.50, exercised by link.resolver, and SCR 6.57 to 6.59 are
+implemented. Every other rule in this table is registered via stub() so it is tracked and
+discoverable through SCR.all_rules(), with no check logic yet.
 """
 
 from __future__ import annotations
@@ -461,6 +461,247 @@ def _structured_elements(component: ipxact.Component) -> Iterator[Tuple[str, ipx
             yield from walk(port.name, port.structured)
 
 
+def _components(linked: "LinkedDesign") -> Iterator[ipxact.Component]:
+    """The components of the design's instances, then the component containing it, once each: a
+    bus interface is in its component's file, not in the design."""
+    components = [instance.component for instance in linked.instances.values()]
+    if linked.component is not None:
+        components.append(linked.component)
+    seen = set()
+    for component in components:
+        if component.vlnv not in seen:
+            seen.add(component.vlnv)
+            yield component
+
+
+_UNMIRRORED = {
+    ipxact.InterfaceMode.MIRRORED_INITIATOR: ipxact.InterfaceMode.INITIATOR,
+    ipxact.InterfaceMode.MIRRORED_TARGET: ipxact.InterfaceMode.TARGET,
+    ipxact.InterfaceMode.MIRRORED_SYSTEM: ipxact.InterfaceMode.SYSTEM,
+}
+
+
+def _mode_constraints(
+    logical_port: ipxact.AbstractionPort, bus_interface: ipxact.BusInterface
+) -> Union[ipxact.WireModeConstraints, ipxact.TransactionalModeConstraints, None]:
+    """The onInitiator, onTarget or onSystem element of a logical port for the mode of the bus
+    interface, looked up as if it were not mirrored; for a system interface, the onSystem element
+    of its group. None for a monitor interface, and when the abstraction definition gives none:
+    then the port has no constraint in that mode (NOTE of 5.5.2).
+    """
+    definition = logical_port.wire or logical_port.transactional
+    if definition is None:
+        return None
+    mode = _UNMIRRORED.get(bus_interface.mode, bus_interface.mode)
+    if mode is ipxact.InterfaceMode.INITIATOR:
+        return definition.on_initiator
+    if mode is ipxact.InterfaceMode.TARGET:
+        return definition.on_target
+    if mode is ipxact.InterfaceMode.SYSTEM:
+        system = bus_interface.system or bus_interface.mirrored_system
+        if system is None:
+            return None
+        return next((s.constraints for s in definition.on_system if s.group == system.group), None)
+    return None
+
+
+def _port_map_element(
+    ports: Dict[str, ipxact.Port], port_map: ipxact.PortMap
+) -> Optional[Tuple[str, Optional[ipxact.WirePort], Optional[ipxact.StructuredPort]]]:
+    """The path, e.g. "bus.inner", and the wire or structured element of the (sub)port a port map's
+    physicalPort and subPorts name. None for a logicalTieOff, a transactional port, or a path that
+    does not resolve, which are left to the other rules.
+    """
+    port = ports.get(port_map.physical_port) if port_map.physical_port is not None else None
+    if port is None:
+        return None
+    wire, structured, path = port.wire, port.structured, [port.name]
+    for reference in port_map.sub_port_refs:
+        sub_port = next(
+            (s for s in (structured.sub_ports if structured else []) if s.name == reference.sub_port_ref), None
+        )
+        if sub_port is None:
+            return None
+        wire, structured = sub_port.wire, sub_port.structured
+        path.append(sub_port.name)
+    if wire is None and structured is None:
+        return None
+    return ".".join(path), wire, structured
+
+
+_REVERSED = {"in": "out", "out": "in", "inout": "inout"}
+
+_ACCEPTED_DIRECTIONS = {
+    "in": (ipxact.Direction.IN, ipxact.Direction.INOUT, ipxact.Direction.PHANTOM),
+    "out": (ipxact.Direction.OUT, ipxact.Direction.INOUT, ipxact.Direction.PHANTOM),
+    "inout": (ipxact.Direction.INOUT, ipxact.Direction.PHANTOM),
+}
+
+
+def _logical_direction_mismatches(
+    linked: "LinkedDesign", logical_direction: str, rule_id: str, rule_name: str
+) -> Iterator[Diagnostic]:
+    """SCR 6.5 to 6.7, for the logical wire ports whose abstraction definition gives
+    logical_direction in the bus interface's mode. Checked once per component of the design (see
+    _components), against the abstraction definitions of the library; one that is not there is
+    SCR 1.2's to report.
+
+    A direction is a constraint only when the onInitiator, onTarget or onSystem element gives it:
+    the XSD says "If this element is present, the direction of this port is restricted", e.g. the
+    AXI low-power group, whose CSYSACK and CACTIVE have none. A structured (sub)port is checked
+    with the direction of its struct or union, if it has one; an interface has none.
+    allLogicalDirectionsAllowed is only an attribute of a wire.
+    """
+    for component in _components(linked):
+        ports = _ports_by_name(component)
+        for bus_interface in component.bus_interfaces:
+            mirrored = bus_interface.mode in _UNMIRRORED
+            for abstraction_type in bus_interface.abstraction_types:
+                definition = linked.library.get_abstraction_definition(abstraction_type.abstraction_ref.vlnv)
+                if definition is None:
+                    continue
+                logical_ports = {p.logical_name: p for p in definition.ports}
+                for port_map in abstraction_type.port_maps:
+                    logical_port = logical_ports.get(port_map.logical_port)
+                    if logical_port is None or logical_port.wire is None:
+                        continue  # SCR 6.1, and SCR 6.12 for a transactional one
+                    constraints = _mode_constraints(logical_port, bus_interface)
+                    if not isinstance(constraints, ipxact.WireModeConstraints):
+                        continue
+                    if constraints.direction != logical_direction:
+                        continue
+                    element = _port_map_element(ports, port_map)
+                    if element is None:
+                        continue
+                    path, wire, structured = element
+                    direction = wire.direction if wire is not None else structured.direction if structured else None
+                    if direction is None or (wire is not None and wire.all_logical_directions_allowed):
+                        continue
+                    expected = _REVERSED[logical_direction] if mirrored else logical_direction
+                    accepted = _ACCEPTED_DIRECTIONS[expected]
+                    if direction in accepted:
+                        continue
+                    reversal = f", reversed to {expected} as the interface is mirrored" if mirrored else ""
+                    allowed = ", ".join(d.value for d in accepted[:-1])
+                    yield Diagnostic(
+                        message=(
+                            f"busInterface '{bus_interface.name}' ({bus_interface.mode.value}) maps logical "
+                            f"port '{port_map.logical_port}' to port '{path}', whose direction is "
+                            f"{direction.value}: abstraction definition {definition.vlnv} gives "
+                            f"'{port_map.logical_port}' direction {logical_direction}{reversal}, so the port "
+                            f"shall be {allowed} or {accepted[-1].value}, or a wire with "
+                            f"allLogicalDirectionsAllowed"
+                        ),
+                        severity=Severity.ERROR,
+                        location=f"{component.vlnv}/{bus_interface.name}",
+                        rule_id=rule_id,
+                        rule_name=rule_name,
+                    )
+
+
+def _find(parents: Dict[object, object], node: object) -> object:
+    parents.setdefault(node, node)
+    while parents[node] != node:
+        parents[node] = parents[parents[node]]
+        node = parents[node]
+    return node
+
+
+def _union(parents: Dict[object, object], a: object, b: object) -> None:
+    parents[_find(parents, a)] = _find(parents, b)
+
+
+def _whole(port: _ConnectedPort) -> bool:
+    return port.part_select is None and port.selection_known and port.transactional is None
+
+
+def _equivalence_classes(linked: "LinkedDesign") -> List[List[_ConnectedPort]]:
+    """The port connection equivalence classes of the design (B.1.6), with the (sub)ports in each.
+    Logical ports are nodes too, one per logical port of each bus interface, so a), port maps,
+    links the (sub)ports a bus interface maps to one logical port; b), an interconnection, links
+    that node to the same logical port of the other interfaces using the same abstraction
+    definition, and so does a monitorInterconnection (7.3.2.2 refers to SCR 6.9); c), an
+    adHocConnection without tiedValue (see _connections), links its ports.
+
+    Only references to all of a (sub)port are followed: one with a partSelect, or a port map with
+    a logical range, may connect some bits only, e.g. two outputs each driving half of a bus,
+    which are not in one class bit by bit. Leaving those out may miss a class, never makes one.
+    """
+    parents: Dict[object, object] = {}
+    members: Dict[str, _ConnectedPort] = {}
+
+    def add(port: _ConnectedPort, node: object) -> None:
+        members.setdefault(port.label, port)
+        _union(parents, port.label, node)
+
+    def map_ports(instance_name: Optional[str], component: ipxact.Component) -> None:
+        ports = _ports_by_name(component)
+        parameters = _configured_parameters(linked, instance_name)
+        for bus_interface in component.bus_interfaces:
+            for abstraction_type in bus_interface.abstraction_types:
+                for port_map in abstraction_type.port_maps:
+                    port = ports.get(port_map.physical_port) if port_map.physical_port is not None else None
+                    if port is None or port_map.is_informative or port_map.logical_range is not None:
+                        continue
+                    connected = _connected_port(
+                        parameters, port, port_map.sub_port_refs, port_map.part_select, instance_name
+                    )
+                    if connected is not None and _whole(connected):
+                        logical = (instance_name, bus_interface.name, abstraction_type.abstraction_ref.vlnv)
+                        add(connected, logical + (port_map.logical_port,))
+
+    for instance in linked.instances.values():
+        map_ports(instance.instance_name, instance.component)
+    if linked.component is not None:
+        map_ports(None, linked.component)
+
+    connected_interfaces = [
+        [(instance_name, bus_interface) for instance_name, bus_interface, _ in _interconnection_ends(linked, i)]
+        for i in linked.interconnections
+    ] + [
+        [(e.instance.instance_name, e.bus_interface) for e in [m.monitored_active_interface] + m.monitor_interfaces]
+        for m in linked.monitor_interconnections
+    ]
+    for interfaces in connected_interfaces:
+        ends = [
+            (instance_name, bus_interface.name, abstraction_type)
+            for instance_name, bus_interface in interfaces
+            for abstraction_type in bus_interface.abstraction_types
+        ]
+        for (instance_a, interface_a, abstraction_a), (instance_b, interface_b, abstraction_b) in combinations(ends, 2):
+            vlnv = abstraction_a.abstraction_ref.vlnv
+            if vlnv != abstraction_b.abstraction_ref.vlnv:
+                continue
+            for logical_port in {m.logical_port for m in abstraction_a.port_maps + abstraction_b.port_maps}:
+                _union(parents, (instance_a, interface_a, vlnv, logical_port), (instance_b, interface_b, vlnv, logical_port))
+
+    for ad_hoc, ports in _ad_hoc_ports(linked):
+        whole = [port for port in ports if _whole(port)]
+        if ad_hoc.tied_value is None and len(whole) > 1:
+            for port in whole:
+                add(port, whole[0].label)
+
+    classes: Dict[object, List[_ConnectedPort]] = {}
+    for label, port in members.items():
+        classes.setdefault(_find(parents, label), []).append(port)
+    return list(classes.values())
+
+
+def _drives(port: _ConnectedPort) -> Optional[str]:
+    """How a (sub)port drives its class, for SCR 6.9: an out port, unless analog, i.e. one of its
+    signalTypeDefs is not digital (C.7.2.2). A port of the component containing the design is seen
+    from inside: its value comes from outside when its direction is in.
+    """
+    direction = port.wire.direction if port.wire else port.structured.direction if port.structured else None
+    if port.external:
+        return "in, driven from outside the design" if direction is ipxact.Direction.IN else None
+    if direction is not ipxact.Direction.OUT:
+        return None
+    if port.wire is not None and any(t.signal_type != "digital" for t in port.wire.signal_type_defs):
+        return None
+    return "out"
+
+
 stub(
     id="SCR 6.1",
     table="B.6",
@@ -531,7 +772,7 @@ stub(
     ),
 )
 
-stub(
+@rule(
     id="SCR 6.5",
     table="B.6",
     name="LogPortInPortDir",
@@ -548,8 +789,12 @@ stub(
         "reversed before doing the comparison."
     ),
 )
+def _check_logical_in_port_directions(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """See _logical_direction_mismatches()."""
+    return _logical_direction_mismatches(linked, "in", "SCR 6.5", "LogPortInPortDir")
 
-stub(
+
+@rule(
     id="SCR 6.6",
     table="B.6",
     name="LogPortOutPortDir",
@@ -566,8 +811,12 @@ stub(
         "reversed before doing the comparison."
     ),
 )
+def _check_logical_out_port_directions(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """See _logical_direction_mismatches()."""
+    return _logical_direction_mismatches(linked, "out", "SCR 6.6", "LogPortOutPortDir")
 
-stub(
+
+@rule(
     id="SCR 6.7",
     table="B.6",
     name="LogPortInoutPortDir",
@@ -584,8 +833,12 @@ stub(
         "reversed before doing the comparison."
     ),
 )
+def _check_logical_inout_port_directions(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """See _logical_direction_mismatches()."""
+    return _logical_direction_mismatches(linked, "inout", "SCR 6.7", "LogPortInoutPortDir")
 
-stub(
+
+@rule(
     id="SCR 6.8",
     table="B.6",
     name="LogPortPresence",
@@ -603,8 +856,47 @@ stub(
         "not apply to interfaces of type monitor."
     ),
 )
+def _check_required_logical_ports_mapped(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked once per component of the design (see _components), for each abstractionType with
+    at least one portMap, against its abstraction definition in the library; one that is not there
+    is SCR 1.2's to report. A port map with isInformative or a logicalTieOff still has the port in
+    it. Applies to wire and transactional logical ports.
+    """
+    for component in _components(linked):
+        for bus_interface in component.bus_interfaces:
+            if bus_interface.mode is ipxact.InterfaceMode.MONITOR:
+                continue
+            for abstraction_type in bus_interface.abstraction_types:
+                if not abstraction_type.port_maps:
+                    continue
+                definition = linked.library.get_abstraction_definition(abstraction_type.abstraction_ref.vlnv)
+                if definition is None:
+                    continue
+                mapped = {port_map.logical_port for port_map in abstraction_type.port_maps}
+                missing = []
+                for logical_port in definition.ports:
+                    constraints = _mode_constraints(logical_port, bus_interface)
+                    if (
+                        constraints is not None
+                        and constraints.presence is ipxact.Presence.REQUIRED
+                        and logical_port.logical_name not in mapped
+                    ):
+                        missing.append(f"'{logical_port.logical_name}'")
+                if missing:
+                    yield Diagnostic(
+                        message=(
+                            f"busInterface '{bus_interface.name}' ({bus_interface.mode.value}) has a port map "
+                            f"for abstraction definition {definition.vlnv}, but does not map its required "
+                            f"logical port{'s' if len(missing) > 1 else ''} {', '.join(missing)}"
+                        ),
+                        severity=Severity.ERROR,
+                        location=f"{component.vlnv}/{bus_interface.name}",
+                        rule_id="SCR 6.8",
+                        rule_name="LogPortPresence",
+                    )
 
-stub(
+
+@rule(
     id="SCR 6.9",
     table="B.6",
     name="OneWireDriver",
@@ -612,6 +904,27 @@ stub(
     post_config=True,
     description="Only one component port in a port connection equivalence class may have the direction out, unless it is an analog port.",
 )
+def _check_one_wire_driver(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """See _equivalence_classes() for how the classes are built, and _drives() for what counts as
+    a driver. One diagnostic per class.
+    """
+    for members in _equivalence_classes(linked):
+        drivers = [(port, how) for port in members for how in [_drives(port)] if how is not None]
+        if len(drivers) < 2:
+            continue
+        yield Diagnostic(
+            message=(
+                f"{len(drivers)} ports drive one port connection equivalence class: "
+                + ", ".join(f"{port.label} ({how})" for port, how in drivers)
+                + "; the class holds "
+                + ", ".join(port.label for port in members)
+            ),
+            severity=Severity.ERROR,
+            location=str(linked.vlnv),
+            rule_id="SCR 6.9",
+            rule_name="OneWireDriver",
+        )
+
 
 stub(
     id="SCR 6.10",
