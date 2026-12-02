@@ -1,13 +1,14 @@
 """IEEE 1685-2022 Annex B, Table B.6: Ports (59 rules, SCR 6.1-6.59).
 
-SCR 6.50 is implemented, exercised by link.resolver. Every other rule in this table is
-registered via stub() so it is tracked and discoverable through SCR.all_rules(), with no check
-logic yet.
+SCR 6.22 and 6.50, exercised by link.resolver, and SCR 6.57 to 6.59 are implemented. Every other
+rule in this table is registered via stub() so it is tracked and discoverable through
+SCR.all_rules(), with no check logic yet.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations, product
 from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple, Union
 
 import ipxact
@@ -22,18 +23,37 @@ if TYPE_CHECKING:
 
 @dataclass
 class _ConnectedPort:
-    """A wire or structured (sub)port at one end of a connection."""
+    """The (sub)port at one end of a connection: exactly one of wire, structured and transactional
+    is set."""
 
     label: str
-    structured: Optional[ipxact.StructuredPort]  # None for a wire (sub)port
-    parameters: List[ipxact.Parameter]  # what its typeParameters may reference
+    external: bool  # a port of the component containing the design, which exports an inner port
+    wire: Optional[ipxact.WirePort]
+    structured: Optional[ipxact.StructuredPort]
+    transactional: Optional[ipxact.TransactionalPort]
+    parameters: List[ipxact.Parameter]  # what its expressions may reference
+
+
+@dataclass
+class _Connection:
+    """Two (sub)ports connected together, by an adHocConnection or through an interconnection."""
+
+    a: _ConnectedPort
+    b: _ConnectedPort
+    how: str  # e.g. "adHocConnection 'c0'"
+    through: str  # e.g. " through logical port 'DATA'", or ""
+    location: str
 
 
 def _connected_port(
-    component: ipxact.Component, port: ipxact.Port, sub_port_refs: Sequence[ipxact.SubPortReference], owner: str
+    component: ipxact.Component,
+    port: ipxact.Port,
+    sub_port_refs: Sequence[ipxact.SubPortReference],
+    instance_name: Optional[str],
 ) -> Optional[_ConnectedPort]:
     """The (sub)port that `port` and its subPortReference path name, or None if the path does not
-    resolve or names a transactional port, which this rule does not cover.
+    resolve, which is left to the rules about references. instance_name is None for a port of the
+    component containing the design.
     """
     wire, structured = port.wire, port.structured
     path = [port.name]
@@ -42,21 +62,118 @@ def _connected_port(
             (s for s in (structured.sub_ports if structured else []) if s.name == reference.sub_port_ref), None
         )
         if sub_port is None:
-            return None  # not this rule's to report
+            return None
         wire, structured = sub_port.wire, sub_port.structured
         path.append(sub_port.name)
-    if wire is None and structured is None:
-        return None
-    return _ConnectedPort(f"{owner}{'.'.join(path)}", structured, list(component.parameters) + list(port.parameters))
+    owner = "external port " if instance_name is None else f"{instance_name}/"
+    return _ConnectedPort(
+        f"{owner}{'.'.join(path)}",
+        instance_name is None,
+        wire,
+        structured,
+        port.transactional if not sub_port_refs else None,
+        list(component.parameters) + list(port.parameters),
+    )
 
 
-def _parameter_value(parameter: ipxact.Parameter, parameters: List[ipxact.Parameter]) -> Union[int, float, str]:
+def _ports_by_name(component: Optional[ipxact.Component]) -> Dict[str, ipxact.Port]:
+    if component is None or component.model is None:
+        return {}
+    return {port.name: port for port in component.model.ports}
+
+
+def _interconnection_ends(
+    linked: "LinkedDesign", interconnection: "LinkedInterconnection"
+) -> List[Tuple[Optional[str], ipxact.BusInterface, ipxact.Component]]:
+    """(instance name, bus interface, component) of each end; None for a hierInterface."""
+    ends: List[Tuple[Optional[str], ipxact.BusInterface, ipxact.Component]] = [
+        (e.instance.instance_name, e.bus_interface, e.instance.component) for e in interconnection.endpoints
+    ]
+    if linked.component is not None:
+        ends += [(None, h.bus_interface, linked.component) for h in interconnection.hier_interfaces]
+    return ends
+
+
+def _mapped_ports(
+    instance_name: Optional[str], component: ipxact.Component, port_maps: List[ipxact.PortMap]
+) -> Dict[str, List[_ConnectedPort]]:
+    """The (sub)ports each logical port is mapped to, keyed by logical port name. An informative
+    port map makes no connection (6.7.3.2 d), so it is left out.
+    """
+    ports = _ports_by_name(component)
+    mapped: Dict[str, List[_ConnectedPort]] = {}
+    for port_map in port_maps:
+        if port_map.is_informative or port_map.physical_port is None:
+            continue
+        port = ports.get(port_map.physical_port)
+        connected = _connected_port(component, port, port_map.sub_port_refs, instance_name) if port else None
+        if connected is not None:
+            mapped.setdefault(port_map.logical_port, []).append(connected)
+    return mapped
+
+
+def _connections(linked: "LinkedDesign") -> Iterator[_Connection]:
+    """Every two (sub)ports connected together. All the (sub)ports of an adHocConnection are.
+    Through an interconnection, following 7.5.5 Rule A, a (sub)port mapped to a logical port is
+    connected to the (sub)port the other interface maps to that same logical port. Only port maps
+    of abstractionTypes referencing the same abstraction definition are compared, so as not to
+    pair logical ports of unrelated abstractions. A reference that does not resolve is left out.
+    """
+    for ad_hoc in linked.design.ad_hoc_connections:
+        ports = [
+            _connected_port(r.instance.component, r.port, r.source.sub_port_refs, r.instance.instance_name)
+            for r in linked.ad_hoc_connections.get(ad_hoc.name, [])
+        ]
+        if linked.component is not None:
+            ports += [
+                _connected_port(linked.component, r.port, r.source.sub_port_refs, None)
+                for r in linked.ad_hoc_external_ports.get(ad_hoc.name, [])
+            ]
+        resolved = [port for port in ports if port is not None]
+        for a, b in combinations(resolved, 2):
+            yield _Connection(a, b, f"adHocConnection '{ad_hoc.name}'", "", f"{linked.vlnv}/{ad_hoc.name}")
+
+    for interconnection in linked.interconnections:
+        seen = set()
+        ends = _interconnection_ends(linked, interconnection)
+        for (instance_a, bus_interface_a, component_a), (instance_b, bus_interface_b, component_b) in combinations(
+            ends, 2
+        ):
+            for abstraction_a, abstraction_b in product(
+                bus_interface_a.abstraction_types, bus_interface_b.abstraction_types
+            ):
+                if abstraction_a.abstraction_ref.vlnv != abstraction_b.abstraction_ref.vlnv:
+                    continue
+                mapped_b = _mapped_ports(instance_b, component_b, abstraction_b.port_maps)
+                for logical_port, ports_a in _mapped_ports(instance_a, component_a, abstraction_a.port_maps).items():
+                    for a, b in product(ports_a, mapped_b.get(logical_port, [])):
+                        if (a.label, b.label, logical_port) in seen:
+                            continue
+                        seen.add((a.label, b.label, logical_port))
+                        yield _Connection(
+                            a,
+                            b,
+                            f"interconnection '{interconnection.name}'",
+                            f" through logical port '{logical_port}'",
+                            f"{linked.vlnv}/{interconnection.name}",
+                        )
+
+
+def _value(
+    expression: Union[ipxact.Parameter, ipxact.Expression], parameters: List[ipxact.Parameter]
+) -> Union[int, float, str]:
     # Two components may write one value differently, e.g. 32 and a parameter that is 32. A value
     # that does not evaluate to a number, e.g. a type name, is compared as written.
     try:
-        return evaluate(parameter, parameter_resolver(parameters))
+        return evaluate(expression, parameter_resolver(parameters))
     except ExpressionError:
-        return parameter.value.value
+        return expression.value.value if isinstance(expression, ipxact.Parameter) else expression.value
+
+
+def _type_parameters(
+    type_parameters: List[ipxact.ModuleParameter], parameters: List[ipxact.Parameter]
+) -> FrozenSet[Tuple[str, object]]:
+    return frozenset((parameter.name, _value(parameter, parameters)) for parameter in type_parameters)
 
 
 def _struct_type(port: _ConnectedPort) -> FrozenSet[Tuple[str, FrozenSet[str], FrozenSet[Tuple[str, object]]]]:
@@ -70,10 +187,7 @@ def _struct_type(port: _ConnectedPort) -> FrozenSet[Tuple[str, FrozenSet[str], F
         (
             type_def.type_name,
             frozenset(definition.value for definition in type_def.type_definitions),
-            frozenset(
-                (parameter.name, _parameter_value(parameter, port.parameters))
-                for parameter in type_def.type_parameters
-            ),
+            _type_parameters(type_def.type_parameters, port.parameters),
         )
         for type_def in port.structured.struct_port_type_defs
     )
@@ -104,35 +218,97 @@ def _incompatibility(a: _ConnectedPort, b: _ConnectedPort) -> Optional[str]:
     return ""
 
 
-def _ports_by_name(component: Optional[ipxact.Component]) -> Dict[str, ipxact.Port]:
-    if component is None or component.model is None:
-        return {}
-    return {port.name: port for port in component.model.ports}
+_SOCKETS = frozenset({"simple_socket", "multi_socket", "tlm_socket"})
 
 
-def _interconnection_ends(
-    linked: "LinkedDesign", interconnection: "LinkedInterconnection"
-) -> List[Tuple[str, ipxact.BusInterface, ipxact.Component]]:
-    ends = [
-        (f"{e.instance.instance_name}/", e.bus_interface, e.instance.component) for e in interconnection.endpoints
-    ]
-    if linked.component is not None:
-        ends += [("external port ", h.bus_interface, linked.component) for h in interconnection.hier_interfaces]
-    return ends
+def _kind(port: ipxact.TransactionalPort) -> Optional[str]:
+    if port.kind == "custom" and port.kind_custom:
+        return f"custom '{port.kind_custom}'"
+    return port.kind
 
 
-def _mapped_ports(
-    owner: str, component: ipxact.Component, port_maps: List[ipxact.PortMap]
-) -> Dict[str, List[_ConnectedPort]]:
-    """The (sub)ports each logical port is mapped to, keyed by logical port name."""
-    ports = _ports_by_name(component)
-    mapped: Dict[str, List[_ConnectedPort]] = {}
-    for port_map in port_maps:
-        port = ports.get(port_map.physical_port) if port_map.physical_port is not None else None
-        connected = _connected_port(component, port, port_map.sub_port_refs, owner) if port else None
-        if connected is not None:
-            mapped.setdefault(port_map.logical_port, []).append(connected)
-    return mapped
+def _payload(protocol: ipxact.Protocol) -> Optional[Tuple[Optional[str], str, Optional[str], bool]]:
+    payload = protocol.payload
+    if payload is None:
+        return None
+    return payload.name, payload.type, payload.extension, payload.extension_mandatory
+
+
+def _trans_type_defs_compatible(
+    x: ipxact.TransTypeDef, x_parameters: List[ipxact.Parameter], y: ipxact.TransTypeDef, y_parameters: List[ipxact.Parameter]
+) -> bool:
+    """Case f) of SCR 6.22. A serviceTypeDef whose typeName is implicit "should not be checked by
+    SCRs" (6.15.22.2 a), so it is left out; so is typeName, which differs between e.g. an sc_port
+    and the sc_export it connects to.
+    """
+    if _type_parameters(x.type_parameters, x_parameters) != _type_parameters(y.type_parameters, y_parameters):
+        return False
+    x_services = {s.type_name for s in x.service_type_defs if not s.type_name_implicit}
+    y_services = {s.type_name for s in y.service_type_defs if not s.type_name_implicit}
+    return not x_services or not y_services or x_services == y_services
+
+
+def _transactional_incompatibilities(a: _ConnectedPort, b: _ConnectedPort) -> List[str]:
+    """What makes two transactional ports incompatible, following cases a) to f) of SCR 6.22. An
+    element only one of them has is not compared, except transTypeDefs, which both or neither
+    shall have. A port has one transTypeDef per set of views, so each transTypeDef of one port
+    shall be compatible with one of the other's.
+
+    Case a) is about the two sides of a connection. A port of the component containing the design
+    is not one: it exports the inner port it connects to, with the same initiative, so a) is not
+    checked when one of them is such a port.
+    """
+    x, y = a.transactional, b.transactional
+    assert x is not None and y is not None
+    problems = []
+    if (
+        not a.external
+        and not b.external
+        and x.initiative == y.initiative
+        and x.initiative in (ipxact.Initiative.REQUIRES, ipxact.Initiative.PROVIDES)
+    ):  # a)
+        problems.append(f"both have initiative {x.initiative.value}")
+    if x.kind and y.kind and _kind(x) != _kind(y) and not (x.kind in _SOCKETS and y.kind in _SOCKETS):  # b)
+        problems.append(f"kinds {_kind(x)} and {_kind(y)}")
+    if x.bus_width and y.bus_width and _value(x.bus_width, a.parameters) != _value(y.bus_width, b.parameters):  # c)
+        problems.append(f"busWidths {x.bus_width.value} and {y.bus_width.value}")
+    if x.protocol and y.protocol:
+        if x.protocol.protocol_type != y.protocol.protocol_type:  # d) and e)
+            problems.append(f"protocolTypes {x.protocol.protocol_type} and {y.protocol.protocol_type}")
+        elif x.protocol.protocol_type == "custom" and None not in (_payload(x.protocol), _payload(y.protocol)):
+            if _payload(x.protocol) != _payload(y.protocol):  # e)
+                problems.append("their payloads differ")
+    if bool(x.trans_type_defs) != bool(y.trans_type_defs):
+        problems.append("only one of them has transTypeDefs")
+    elif not all(
+        any(_trans_type_defs_compatible(p, p_parameters, q, q_parameters) for q in others)
+        for ours, p_parameters, others, q_parameters in (
+            (x.trans_type_defs, a.parameters, y.trans_type_defs, b.parameters),
+            (y.trans_type_defs, b.parameters, x.trans_type_defs, a.parameters),
+        )
+        for p in ours
+    ):  # f)
+        problems.append("their transTypeDefs differ in typeParameters or serviceTypeDef typeNames")
+    return problems
+
+
+def _structured_elements(component: ipxact.Component) -> Iterator[Tuple[str, ipxact.StructuredPort]]:
+    """Every structured element of the component's ports and of their subPorts, with the path of
+    the (sub)port holding it, e.g. "bus.inner".
+    """
+
+    def walk(path: str, structured: ipxact.StructuredPort) -> Iterator[Tuple[str, ipxact.StructuredPort]]:
+        yield path, structured
+        for sub_port in structured.sub_ports:
+            if sub_port.structured is not None:
+                yield from walk(f"{path}.{sub_port.name}", sub_port.structured)
+
+    if component.model is None:
+        return
+    for port in component.model.ports:
+        if port.structured is not None:
+            yield from walk(port.name, port.structured)
+
 
 stub(
     id="SCR 6.1",
@@ -441,7 +617,7 @@ stub(
     ),
 )
 
-stub(
+@rule(
     id="SCR 6.22",
     table="B.6",
     name="TransactionalPortConnection",
@@ -462,6 +638,29 @@ stub(
         "and not implicit) are the same."
     ),
 )
+def _check_transactional_port_connections(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checks the connections _connections() finds between two transactional ports. Initiatives
+    are incompatible when both are requires or both are provides; both and phantom are compatible
+    with any initiative. See _transactional_incompatibilities() for the details.
+    """
+    for connection in _connections(linked):
+        a, b = connection.a, connection.b
+        if a.transactional is None or b.transactional is None:
+            continue
+        problems = _transactional_incompatibilities(a, b)
+        if not problems:
+            continue
+        yield Diagnostic(
+            message=(
+                f"{connection.how} connects {a.label} and {b.label}{connection.through}, which are not "
+                f"compatible: {'; '.join(problems)}"
+            ),
+            severity=Severity.ERROR,
+            location=connection.location,
+            rule_id="SCR 6.22",
+            rule_name="TransactionalPortConnection",
+        )
+
 
 stub(
     id="SCR 6.23",
@@ -742,70 +941,28 @@ stub(
     ),
 )
 def _check_wire_and_structured_port_connections(linked: "LinkedDesign") -> Iterator[Diagnostic]:
-    """Every two (sub)ports of an adHocConnection are connected together. Through an
-    interconnection, following 7.5.5 Rule A, a (sub)port mapped to a logical port is connected to
-    the (sub)port the other interface maps to that same logical port. Only port maps of
-    abstractionTypes referencing the same abstraction definition are compared, so as not to pair
-    logical ports of unrelated abstractions. A reference that does not resolve is left to the
-    rules about references (e.g. SCR 13.5), transactional ports to SCR 6.22, and the bit widths
-    of packed connections to SCR 6.24.
+    """Checks the connections _connections() finds between two wire or structured (sub)ports.
+    Transactional ports are left to SCR 6.22, and the bit widths of packed connections to
+    SCR 6.24.
     """
-    for ad_hoc in linked.design.ad_hoc_connections:
-        ports = [
-            _connected_port(r.instance.component, r.port, r.source.sub_port_refs, f"{r.instance.instance_name}/")
-            for r in linked.ad_hoc_connections.get(ad_hoc.name, [])
-        ]
-        if linked.component is not None:
-            ports += [
-                _connected_port(linked.component, r.port, r.source.sub_port_refs, "external port ")
-                for r in linked.ad_hoc_external_ports.get(ad_hoc.name, [])
-            ]
-        resolved = [port for port in ports if port is not None]
-        for i, a in enumerate(resolved):
-            for b in resolved[i + 1:]:
-                detail = _incompatibility(a, b)
-                if detail is None:
-                    continue
-                yield Diagnostic(
-                    message=(
-                        f"adHocConnection '{ad_hoc.name}' connects {a.label} ({_describe(a)}) and "
-                        f"{b.label} ({_describe(b)}), which are not compatible{detail}"
-                    ),
-                    severity=Severity.ERROR,
-                    location=f"{linked.vlnv}/{ad_hoc.name}",
-                    rule_id="SCR 6.50",
-                    rule_name="WireAndStructuredPortConnection",
-                )
+    for connection in _connections(linked):
+        a, b = connection.a, connection.b
+        if a.transactional is not None or b.transactional is not None:
+            continue
+        detail = _incompatibility(a, b)
+        if detail is None:
+            continue
+        yield Diagnostic(
+            message=(
+                f"{connection.how} connects {a.label} ({_describe(a)}) and {b.label} ({_describe(b)})"
+                f"{connection.through}, which are not compatible{detail}"
+            ),
+            severity=Severity.ERROR,
+            location=connection.location,
+            rule_id="SCR 6.50",
+            rule_name="WireAndStructuredPortConnection",
+        )
 
-    for interconnection in linked.interconnections:
-        ends = _interconnection_ends(linked, interconnection)
-        reported = set()
-        for i, (owner_a, bus_interface_a, component_a) in enumerate(ends):
-            for owner_b, bus_interface_b, component_b in ends[i + 1:]:
-                for abstraction_a in bus_interface_a.abstraction_types:
-                    for abstraction_b in bus_interface_b.abstraction_types:
-                        if abstraction_a.abstraction_ref.vlnv != abstraction_b.abstraction_ref.vlnv:
-                            continue
-                        mapped_b = _mapped_ports(owner_b, component_b, abstraction_b.port_maps)
-                        mapped_a = _mapped_ports(owner_a, component_a, abstraction_a.port_maps)
-                        for logical_port, ports_a in mapped_a.items():
-                            for a in ports_a:
-                                for b in mapped_b.get(logical_port, []):
-                                    detail = _incompatibility(a, b)
-                                    if detail is None or (a.label, b.label, logical_port) in reported:
-                                        continue
-                                    reported.add((a.label, b.label, logical_port))
-                                    yield Diagnostic(
-                                        message=(
-                                            f"interconnection '{interconnection.name}' connects {a.label} "
-                                            f"({_describe(a)}) and {b.label} ({_describe(b)}) through logical "
-                                            f"port '{logical_port}', which are not compatible{detail}"
-                                        ),
-                                        severity=Severity.ERROR,
-                                        location=f"{linked.vlnv}/{interconnection.name}",
-                                        rule_id="SCR 6.50",
-                                        rule_name="WireAndStructuredPortConnection",
-                                    )
 
 stub(
     id="SCR 6.51",
@@ -861,7 +1018,7 @@ stub(
     description="In a reference to a structured port, explicit partSelect or implicit range element shall be applied only to the leave ports in the port reference.",
 )
 
-stub(
+@rule(
     id="SCR 6.57",
     table="B.6",
     name="noInterfaceInStructOrUnion",
@@ -869,8 +1026,27 @@ stub(
     post_config=False,
     description="A structured port or subPort containing a struct or union element shall not have subPort elements that contain an interface element.",
 )
+def _check_no_interface_in_struct_or_union(document: object) -> Iterator[Diagnostic]:
+    if not isinstance(document, ipxact.Component):
+        return
+    for path, structured in _structured_elements(document):
+        if structured.struct_type not in ("struct", "union"):
+            continue
+        for sub_port in structured.sub_ports:
+            if sub_port.structured is not None and sub_port.structured.struct_type == "interface":
+                yield Diagnostic(
+                    message=(
+                        f"structured port '{path}' is a {structured.struct_type}, but its subPort "
+                        f"'{sub_port.name}' is an interface"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{document.vlnv}/{path}",
+                    rule_id="SCR 6.57",
+                    rule_name="noInterfaceInStructOrUnion",
+                )
 
-stub(
+
+@rule(
     id="SCR 6.58",
     table="B.6",
     name="structPortVectorRequiresPacked",
@@ -878,8 +1054,22 @@ stub(
     post_config=False,
     description="A structured port cannot contain a vector if the packed attribute is set to false.",
 )
+def _check_unpacked_struct_port_has_no_vector(document: object) -> Iterator[Diagnostic]:
+    """Also checks the structured element of a subPort, which has its own packed attribute."""
+    if not isinstance(document, ipxact.Component):
+        return
+    for path, structured in _structured_elements(document):
+        if not structured.packed and structured.vectors:
+            yield Diagnostic(
+                message=f"structured port '{path}' has a vector, but packed is false",
+                severity=Severity.ERROR,
+                location=f"{document.vlnv}/{path}",
+                rule_id="SCR 6.58",
+                rule_name="structPortVectorRequiresPacked",
+            )
 
-stub(
+
+@rule(
     id="SCR 6.59",
     table="B.6",
     name="structPortInterfaceRequiresUnpacked",
@@ -887,3 +1077,17 @@ stub(
     post_config=False,
     description="A structured port cannot contain an interface element if the packed attribute is set to true.",
 )
+def _check_interface_struct_port_is_unpacked(document: object) -> Iterator[Diagnostic]:
+    """Also checks the structured element of a subPort, which has its own packed attribute."""
+    if not isinstance(document, ipxact.Component):
+        return
+    for path, structured in _structured_elements(document):
+        if structured.struct_type == "interface" and structured.packed:
+            yield Diagnostic(
+                # packed defaults to true (6.15.23.2 a), so an interface has to set it to false.
+                message=f"structured port '{path}' is an interface, but packed is true (its default)",
+                severity=Severity.ERROR,
+                location=f"{document.vlnv}/{path}",
+                rule_id="SCR 6.59",
+                rule_name="structPortInterfaceRequiresUnpacked",
+            )

@@ -632,3 +632,216 @@ def test_scr_6_50_checks_the_ports_behind_a_hier_interface():
         "interconnection 'ic0' connects u0/data (wire) and external port data (unpacked struct) through "
         "logical port 'DATA', which are not compatible"
     ]
+
+
+def test_scr_6_50_ignores_an_informative_port_map():
+    # an informative port map makes no connection (6.7.3.2 d).
+    informative = _mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("DATA", "data"))
+    informative.abstraction_types[0].port_maps[0].is_informative = True
+    a = _ported_component(
+        "a",
+        _structured_port("data", packed=False),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.INITIATOR, ("DATA", "data"))],
+    )
+    b = _ported_component("b", _wire_port("data"), bus_interfaces=[informative])
+
+    assert _scr_6_50(_link_interconnection(a, b)) == []
+
+
+# SCR 6.22: transactional ports connected by an ad hoc connection or through an interconnection.
+
+I = ipxact.Initiative
+
+
+def _trans_port(name, initiative=I.REQUIRES, **kwargs):
+    return ipxact.Port(name=name, transactional=ipxact.TransactionalPort(initiative=initiative, **kwargs))
+
+
+def _trans_type_def(type_name="sc_port", width="32", services=()):
+    return ipxact.TransTypeDef(
+        type_name=type_name,
+        type_parameters=[ipxact.ModuleParameter(name="WIDTH", value=ipxact.Expression(width))],
+        service_type_defs=[ipxact.ServiceTypeDef(type_name=n, type_name_implicit=implicit) for n, implicit in services],
+    )
+
+
+def _scr_6_22(linked):
+    return [d.message for d in linked.diagnostics if d.rule_id == "SCR 6.22"]
+
+
+def _connect_transactional(a_port, b_port, b_parameters=()):
+    a = _ported_component("a", a_port)
+    b = _ported_component("b", b_port, parameters=b_parameters)
+    return _link_ad_hoc([a, b], _ad_hoc("c0", _port_ref("u0", a_port.name), _port_ref("u1", b_port.name)))
+
+
+def test_scr_6_22_accepts_compatible_transactional_ports():
+    data_width = ipxact.Parameter(name="DATA_W", value=ipxact.Expression("32"), parameter_id="DATA_W_ID", type="int")
+    a = _trans_port(
+        "t",
+        I.REQUIRES,
+        kind="tlm_socket",
+        bus_width=ipxact.Expression("32"),
+        protocol=ipxact.Protocol(protocol_type="tlm"),
+        trans_type_defs=[_trans_type_def("sc_port", services=[("tlm_if", False)])],
+    )
+    b = _trans_port(
+        "t",
+        I.PROVIDES,
+        kind="simple_socket",  # b): both are sockets
+        bus_width=ipxact.Expression("DATA_W_ID"),  # c): 32 too
+        protocol=ipxact.Protocol(protocol_type="tlm"),
+        # f): typeName does not count, and an implicit serviceTypeDef is not checked.
+        trans_type_defs=[_trans_type_def("sc_export", width="DATA_W_ID", services=[("tlm_if", False), ("x", True)])],
+    )
+
+    assert _scr_6_22(_connect_transactional(a, b, [data_width])) == []
+
+
+def test_scr_6_22_accepts_both_and_phantom_initiatives():
+    for initiative in (I.BOTH, I.PHANTOM):
+        assert _scr_6_22(_connect_transactional(_trans_port("t", I.REQUIRES), _trans_port("t", initiative))) == []
+
+
+def test_scr_6_22_reports_each_incompatibility():
+    a = _trans_port(
+        "t",
+        I.REQUIRES,
+        kind="tlm_port",
+        bus_width=ipxact.Expression("32"),
+        protocol=ipxact.Protocol(protocol_type="tlm"),
+        trans_type_defs=[_trans_type_def()],
+    )
+    b = _trans_port(
+        "t", I.REQUIRES, kind="simple_socket", bus_width=ipxact.Expression("64"), protocol=ipxact.Protocol(protocol_type="custom")
+    )
+
+    assert _scr_6_22(_connect_transactional(a, b)) == [
+        "adHocConnection 'c0' connects u0/t and u1/t, which are not compatible: both have initiative requires; "
+        "kinds tlm_port and simple_socket; busWidths 32 and 64; protocolTypes tlm and custom; "
+        "only one of them has transTypeDefs"
+    ]
+
+
+def test_scr_6_22_compares_custom_payloads_and_trans_type_defs():
+    def port(initiative, payload, width, service):
+        return _trans_port(
+            "t",
+            initiative,
+            protocol=ipxact.Protocol(protocol_type="custom", payload=ipxact.Payload(type=payload)),
+            trans_type_defs=[_trans_type_def(width=width, services=[(service, False)])],
+        )
+
+    linked = _connect_transactional(port(I.REQUIRES, "generic", "32", "tlm_if"), port(I.PROVIDES, "specific", "64", "other_if"))
+
+    assert _scr_6_22(linked) == [
+        "adHocConnection 'c0' connects u0/t and u1/t, which are not compatible: their payloads differ; "
+        "their transTypeDefs differ in typeParameters or serviceTypeDef typeNames"
+    ]
+
+
+def test_scr_6_22_checks_ports_connected_through_an_interconnection():
+    a = _ported_component(
+        "a",
+        _trans_port("t", I.PROVIDES),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.INITIATOR, ("TLM", "t"))],
+    )
+    b = _ported_component(
+        "b",
+        _trans_port("t", I.PROVIDES),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("TLM", "t"))],
+    )
+
+    linked = _link_interconnection(a, b)
+
+    assert _scr_6_22(linked) == [
+        "interconnection 'ic0' connects u0/t and u1/t through logical port 'TLM', which are not compatible: "
+        "both have initiative provides"
+    ]
+    assert _scr_6_50(linked) == []
+
+
+# SCR 6.57 to 6.59: the shape of a structured port, checked on the component alone.
+
+
+def _single_doc(component, rule_id):
+    return [(d.message, d.location) for d in SCR.run_single_doc_checks(component) if d.rule_id == rule_id]
+
+
+def test_scr_6_57_reports_an_interface_sub_port_in_a_struct_or_union():
+    interface = ipxact.SubPort(name="intf", structured=_structured(struct_type="interface", packed=False))
+    component = _ported_component(
+        "a",
+        _structured_port("s", sub_ports=[interface]),
+        _structured_port("i", struct_type="interface", packed=False, sub_ports=[interface]),  # allowed in an interface
+    )
+
+    assert _single_doc(component, "SCR 6.57") == [
+        ("structured port 's' is a struct, but its subPort 'intf' is an interface", f"{component.vlnv}/s")
+    ]
+
+
+def test_scr_6_58_reports_a_vector_on_an_unpacked_structured_port_or_sub_port():
+    def vectored(packed):
+        structured = _structured(packed=packed)
+        structured.vectors = [ipxact.Vector(left=ipxact.Expression("7"), right=ipxact.Expression("0"))]
+        return structured
+
+    component = _ported_component(
+        "a",
+        ipxact.Port(name="packed", structured=vectored(True)),
+        ipxact.Port(name="unpacked", structured=vectored(False)),
+        _structured_port("outer", sub_ports=[ipxact.SubPort(name="inner", structured=vectored(False))]),
+    )
+
+    assert _single_doc(component, "SCR 6.58") == [
+        ("structured port 'unpacked' has a vector, but packed is false", f"{component.vlnv}/unpacked"),
+        ("structured port 'outer.inner' has a vector, but packed is false", f"{component.vlnv}/outer.inner"),
+    ]
+
+
+def test_scr_6_59_reports_a_packed_interface_including_by_default():
+    component = _ported_component(
+        "a",
+        _structured_port("unpacked", struct_type="interface", packed=False),
+        _structured_port("by_default", struct_type="interface"),  # packed defaults to true
+    )
+
+    assert _single_doc(component, "SCR 6.59") == [
+        ("structured port 'by_default' is an interface, but packed is true (its default)", f"{component.vlnv}/by_default")
+    ]
+
+
+def test_scr_6_22_does_not_compare_initiatives_with_a_port_of_the_containing_component():
+    # the boundary port exports the inner one, with the same initiative.
+    top = _ported_component(
+        "top",
+        _trans_port("t", I.PROVIDES, kind="tlm_port"),
+        bus_interfaces=[_mapped_bus_interface("hbif", ipxact.InterfaceMode.TARGET, ("TLM", "t"))],
+        design=TOP_DESIGN,
+    )
+    a = _ported_component(
+        "a",
+        _trans_port("t", I.PROVIDES, kind="simple_socket"),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("TLM", "t"))],
+    )
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv)],
+        interconnections=[
+            ipxact.Interconnection(
+                name="ic0", active_interface=_active_interface("u0", "bif"), hier_interfaces=[ipxact.HierInterface(bus_ref="hbif")]
+            )
+        ],
+        ad_hoc_connections=[_ad_hoc("c0", _port_ref("u0", "t"), ipxact.ExternalPortReference(port_ref="t"))],
+    )
+
+    linked = link(design, _make_library(top, a))
+
+    # the other cases still apply.
+    assert _scr_6_22(linked) == [
+        "adHocConnection 'c0' connects u0/t and external port t, which are not compatible: "
+        "kinds simple_socket and tlm_port",
+        "interconnection 'ic0' connects u0/t and external port t through logical port 'TLM', which are not "
+        "compatible: kinds simple_socket and tlm_port",
+    ]
