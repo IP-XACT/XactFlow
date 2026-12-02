@@ -1,12 +1,138 @@
 """IEEE 1685-2022 Annex B, Table B.6: Ports (59 rules, SCR 6.1-6.59).
 
-None of these are implemented yet; every rule is registered via stub() so it is tracked and
-discoverable through SCR.all_rules().
+SCR 6.50 is implemented, exercised by link.resolver. Every other rule in this table is
+registered via stub() so it is tracked and discoverable through SCR.all_rules(), with no check
+logic yet.
 """
 
 from __future__ import annotations
 
-from .registry import stub
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple, Union
+
+import ipxact
+
+from ..diagnostics import Diagnostic, Severity
+from ..expressions import ExpressionError, evaluate, parameter_resolver
+from .registry import rule, stub
+
+if TYPE_CHECKING:
+    from ..link.model import LinkedDesign, LinkedInterconnection
+
+
+@dataclass
+class _ConnectedPort:
+    """A wire or structured (sub)port at one end of a connection."""
+
+    label: str
+    structured: Optional[ipxact.StructuredPort]  # None for a wire (sub)port
+    parameters: List[ipxact.Parameter]  # what its typeParameters may reference
+
+
+def _connected_port(
+    component: ipxact.Component, port: ipxact.Port, sub_port_refs: Sequence[ipxact.SubPortReference], owner: str
+) -> Optional[_ConnectedPort]:
+    """The (sub)port that `port` and its subPortReference path name, or None if the path does not
+    resolve or names a transactional port, which this rule does not cover.
+    """
+    wire, structured = port.wire, port.structured
+    path = [port.name]
+    for reference in sub_port_refs:
+        sub_port = next(
+            (s for s in (structured.sub_ports if structured else []) if s.name == reference.sub_port_ref), None
+        )
+        if sub_port is None:
+            return None  # not this rule's to report
+        wire, structured = sub_port.wire, sub_port.structured
+        path.append(sub_port.name)
+    if wire is None and structured is None:
+        return None
+    return _ConnectedPort(f"{owner}{'.'.join(path)}", structured, list(component.parameters) + list(port.parameters))
+
+
+def _parameter_value(parameter: ipxact.Parameter, parameters: List[ipxact.Parameter]) -> Union[int, float, str]:
+    # Two components may write one value differently, e.g. 32 and a parameter that is 32. A value
+    # that does not evaluate to a number, e.g. a type name, is compared as written.
+    try:
+        return evaluate(parameter, parameter_resolver(parameters))
+    except ExpressionError:
+        return parameter.value.value
+
+
+def _struct_type(port: _ConnectedPort) -> FrozenSet[Tuple[str, FrozenSet[str], FrozenSet[Tuple[str, object]]]]:
+    """The typeName, typeDefinitions and typeParameters of each structPortTypeDef of an unpacked
+    port. A port has one structPortTypeDef per set of views, and two components need not name
+    their views alike, so viewRefs are left out; so is role, the SystemVerilog modport, which
+    differs between the two ends of an interface.
+    """
+    assert port.structured is not None
+    return frozenset(
+        (
+            type_def.type_name,
+            frozenset(definition.value for definition in type_def.type_definitions),
+            frozenset(
+                (parameter.name, _parameter_value(parameter, port.parameters))
+                for parameter in type_def.type_parameters
+            ),
+        )
+        for type_def in port.structured.struct_port_type_defs
+    )
+
+
+def _describe(port: _ConnectedPort) -> str:
+    if port.structured is None:
+        return "wire"
+    return f"{'packed' if port.structured.packed else 'unpacked'} {port.structured.struct_type}"
+
+
+def _incompatibility(a: _ConnectedPort, b: _ConnectedPort) -> Optional[str]:
+    """None if a and b are compatible, following cases a) to d) of SCR 6.50; otherwise the detail
+    to add to the message, which may be empty.
+    """
+    if a.structured is None or b.structured is None:
+        structured = a.structured or b.structured
+        if structured is None or structured.packed:  # a) and b)
+            return None
+    elif a.structured.packed and b.structured.packed:  # c)
+        return None
+    elif not a.structured.packed and not b.structured.packed:  # d)
+        if a.structured.struct_type != b.structured.struct_type:
+            return ""
+        if _struct_type(a) == _struct_type(b):
+            return None
+        return ": their typeName, typeDefinition or typeParameters differ"
+    return ""
+
+
+def _ports_by_name(component: Optional[ipxact.Component]) -> Dict[str, ipxact.Port]:
+    if component is None or component.model is None:
+        return {}
+    return {port.name: port for port in component.model.ports}
+
+
+def _interconnection_ends(
+    linked: "LinkedDesign", interconnection: "LinkedInterconnection"
+) -> List[Tuple[str, ipxact.BusInterface, ipxact.Component]]:
+    ends = [
+        (f"{e.instance.instance_name}/", e.bus_interface, e.instance.component) for e in interconnection.endpoints
+    ]
+    if linked.component is not None:
+        ends += [("external port ", h.bus_interface, linked.component) for h in interconnection.hier_interfaces]
+    return ends
+
+
+def _mapped_ports(
+    owner: str, component: ipxact.Component, port_maps: List[ipxact.PortMap]
+) -> Dict[str, List[_ConnectedPort]]:
+    """The (sub)ports each logical port is mapped to, keyed by logical port name."""
+    ports = _ports_by_name(component)
+    mapped: Dict[str, List[_ConnectedPort]] = {}
+    for port_map in port_maps:
+        port = ports.get(port_map.physical_port) if port_map.physical_port is not None else None
+        connected = _connected_port(component, port, port_map.sub_port_refs, owner) if port else None
+        if connected is not None:
+            mapped.setdefault(port_map.logical_port, []).append(connected)
+    return mapped
 
 stub(
     id="SCR 6.1",
@@ -598,7 +724,7 @@ stub(
     description="If a packetField has the isOpcode qualifier, then it must have a fixed value.",
 )
 
-stub(
+@rule(
     id="SCR 6.50",
     table="B.6",
     name="WireAndStructuredPortConnection",
@@ -615,6 +741,71 @@ stub(
         "the same typeName, typeDefinition, and typeParameters."
     ),
 )
+def _check_wire_and_structured_port_connections(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Every two (sub)ports of an adHocConnection are connected together. Through an
+    interconnection, following 7.5.5 Rule A, a (sub)port mapped to a logical port is connected to
+    the (sub)port the other interface maps to that same logical port. Only port maps of
+    abstractionTypes referencing the same abstraction definition are compared, so as not to pair
+    logical ports of unrelated abstractions. A reference that does not resolve is left to the
+    rules about references (e.g. SCR 13.5), transactional ports to SCR 6.22, and the bit widths
+    of packed connections to SCR 6.24.
+    """
+    for ad_hoc in linked.design.ad_hoc_connections:
+        ports = [
+            _connected_port(r.instance.component, r.port, r.source.sub_port_refs, f"{r.instance.instance_name}/")
+            for r in linked.ad_hoc_connections.get(ad_hoc.name, [])
+        ]
+        if linked.component is not None:
+            ports += [
+                _connected_port(linked.component, r.port, r.source.sub_port_refs, "external port ")
+                for r in linked.ad_hoc_external_ports.get(ad_hoc.name, [])
+            ]
+        resolved = [port for port in ports if port is not None]
+        for i, a in enumerate(resolved):
+            for b in resolved[i + 1:]:
+                detail = _incompatibility(a, b)
+                if detail is None:
+                    continue
+                yield Diagnostic(
+                    message=(
+                        f"adHocConnection '{ad_hoc.name}' connects {a.label} ({_describe(a)}) and "
+                        f"{b.label} ({_describe(b)}), which are not compatible{detail}"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{linked.vlnv}/{ad_hoc.name}",
+                    rule_id="SCR 6.50",
+                    rule_name="WireAndStructuredPortConnection",
+                )
+
+    for interconnection in linked.interconnections:
+        ends = _interconnection_ends(linked, interconnection)
+        reported = set()
+        for i, (owner_a, bus_interface_a, component_a) in enumerate(ends):
+            for owner_b, bus_interface_b, component_b in ends[i + 1:]:
+                for abstraction_a in bus_interface_a.abstraction_types:
+                    for abstraction_b in bus_interface_b.abstraction_types:
+                        if abstraction_a.abstraction_ref.vlnv != abstraction_b.abstraction_ref.vlnv:
+                            continue
+                        mapped_b = _mapped_ports(owner_b, component_b, abstraction_b.port_maps)
+                        mapped_a = _mapped_ports(owner_a, component_a, abstraction_a.port_maps)
+                        for logical_port, ports_a in mapped_a.items():
+                            for a in ports_a:
+                                for b in mapped_b.get(logical_port, []):
+                                    detail = _incompatibility(a, b)
+                                    if detail is None or (a.label, b.label, logical_port) in reported:
+                                        continue
+                                    reported.add((a.label, b.label, logical_port))
+                                    yield Diagnostic(
+                                        message=(
+                                            f"interconnection '{interconnection.name}' connects {a.label} "
+                                            f"({_describe(a)}) and {b.label} ({_describe(b)}) through logical "
+                                            f"port '{logical_port}', which are not compatible{detail}"
+                                        ),
+                                        severity=Severity.ERROR,
+                                        location=f"{linked.vlnv}/{interconnection.name}",
+                                        rule_id="SCR 6.50",
+                                        rule_name="WireAndStructuredPortConnection",
+                                    )
 
 stub(
     id="SCR 6.51",

@@ -297,3 +297,338 @@ def test_initiator_to_target_connection_has_no_mode_diagnostics():
     linked = link(design, library)
 
     assert linked.diagnostics == []
+
+
+# SCR 6.50: ports connected by an ad hoc connection or through an interconnection.
+
+ABS_A = ipxact.VLNV("example.org", "bus", "bus_a.absDef", "1.0")
+ABS_B = ipxact.VLNV("example.org", "bus", "bus_b.absDef", "1.0")
+TOP = ipxact.VLNV("example.org", "soc", "top", "1.0")
+TOP_DESIGN = ipxact.VLNV("example.org", "soc", "top_design", "1.0")
+
+
+def _wire_port(name):
+    return ipxact.Port(name=name, wire=ipxact.WirePort(direction=ipxact.Direction.IN))
+
+
+def _structured(struct_type="struct", packed=True, type_name="bus_t", type_parameters=(), sub_ports=()):
+    return ipxact.StructuredPort(
+        struct_type=struct_type,
+        packed=packed,
+        sub_ports=list(sub_ports),
+        struct_port_type_defs=[ipxact.StructPortTypeDef(type_name=type_name, type_parameters=list(type_parameters))],
+    )
+
+
+def _structured_port(name, **kwargs):
+    return ipxact.Port(name=name, structured=_structured(**kwargs))
+
+
+def _ported_component(name, *ports, bus_interfaces=(), parameters=(), design=None):
+    """A component with ports; with design, a top-level one whose 'rtl' view instantiates it."""
+    model = ipxact.Model(ports=list(ports))
+    if design is not None:
+        model.design_instantiations = [ipxact.DesignInstantiation(name="rtl_design", design_ref=_vlnv_ref(design))]
+        model.views = [ipxact.View(name="rtl", design_instantiation_ref="rtl_design")]
+    return ipxact.Component(
+        vlnv=ipxact.VLNV("example.org", "ip", name, "1.0"),
+        bus_interfaces=list(bus_interfaces),
+        parameters=list(parameters),
+        model=model,
+    )
+
+
+def _port_ref(instance_name, port_name, *sub_ports):
+    return ipxact.InternalPortReference(
+        component_instance_ref=instance_name,
+        port_ref=port_name,
+        sub_port_refs=[ipxact.SubPortReference(sub_port_ref=s) for s in sub_ports],
+    )
+
+
+def _ad_hoc(name, *references):
+    internal = [r for r in references if isinstance(r, ipxact.InternalPortReference)]
+    external = [r for r in references if isinstance(r, ipxact.ExternalPortReference)]
+    return ipxact.AdHocConnection(name=name, internal_port_references=internal, external_port_references=external)
+
+
+def _link_ad_hoc(components, *ad_hoc_connections):
+    """Links a design instantiating each component once, as u0, u1, ..., with these connections."""
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance(f"u{i}", c.vlnv) for i, c in enumerate(components)],
+        ad_hoc_connections=list(ad_hoc_connections),
+    )
+    return link(design, _make_library(*components))
+
+
+def _scr_6_50(linked):
+    return [d.message for d in linked.diagnostics if d.rule_id == "SCR 6.50"]
+
+
+def test_scr_6_50_accepts_the_compatible_pairs():
+    a = _ported_component(
+        "a",
+        _wire_port("w"),
+        _structured_port("packed_s"),
+        _structured_port("packed_u", struct_type="union", type_name="other_t"),
+        _structured_port("unpacked_s", packed=False),
+    )
+    b = _ported_component(
+        "b",
+        _wire_port("w"),
+        _structured_port("packed_s", type_name="other_t"),
+        _structured_port("unpacked_s", packed=False),
+    )
+
+    linked = _link_ad_hoc(
+        [a, b],
+        _ad_hoc("wires", _port_ref("u0", "w"), _port_ref("u1", "w")),  # a)
+        _ad_hoc("wire_to_packed", _port_ref("u0", "w"), _port_ref("u1", "packed_s")),  # b)
+        # c): a different struct type or typeName does not matter when both are packed.
+        _ad_hoc("packed", _port_ref("u0", "packed_u"), _port_ref("u1", "packed_s")),
+        _ad_hoc("unpacked", _port_ref("u0", "unpacked_s"), _port_ref("u1", "unpacked_s")),  # d)
+    )
+
+    assert _scr_6_50(linked) == []
+
+
+def test_scr_6_50_reports_a_wire_connected_to_an_unpacked_structured_port():
+    a = _ported_component("a", _wire_port("w"))
+    b = _ported_component("b", _structured_port("s", packed=False))
+
+    linked = _link_ad_hoc([a, b], _ad_hoc("c0", _port_ref("u0", "w"), _port_ref("u1", "s")))
+
+    assert _scr_6_50(linked) == [
+        "adHocConnection 'c0' connects u0/w (wire) and u1/s (unpacked struct), which are not compatible"
+    ]
+    assert [d.location for d in linked.diagnostics if d.rule_id == "SCR 6.50"] == [f"{TOP_DESIGN}/c0"]
+
+
+def test_scr_6_50_reports_a_packed_structured_port_connected_to_an_unpacked_one():
+    a = _ported_component("a", _structured_port("s"))
+    b = _ported_component("b", _structured_port("s", packed=False))
+
+    linked = _link_ad_hoc([a, b], _ad_hoc("c0", _port_ref("u0", "s"), _port_ref("u1", "s")))
+
+    assert _scr_6_50(linked) == [
+        "adHocConnection 'c0' connects u0/s (packed struct) and u1/s (unpacked struct), which are not compatible"
+    ]
+
+
+def test_scr_6_50_reports_unpacked_ports_of_different_struct_types():
+    a = _ported_component("a", _structured_port("s", packed=False))
+    b = _ported_component("b", _structured_port("s", struct_type="union", packed=False))
+
+    linked = _link_ad_hoc([a, b], _ad_hoc("c0", _port_ref("u0", "s"), _port_ref("u1", "s")))
+
+    assert _scr_6_50(linked) == [
+        "adHocConnection 'c0' connects u0/s (unpacked struct) and u1/s (unpacked union), which are not compatible"
+    ]
+
+
+def test_scr_6_50_reports_unpacked_ports_of_different_type_names_or_parameters():
+    def width(value):
+        return ipxact.ModuleParameter(name="WIDTH", value=ipxact.Expression(value))
+
+    a = _ported_component(
+        "a",
+        _structured_port("s", packed=False, type_name="bus_t"),
+        _structured_port("p", packed=False, type_parameters=[width("32")]),
+    )
+    b = _ported_component(
+        "b",
+        _structured_port("s", packed=False, type_name="other_t"),
+        _structured_port("p", packed=False, type_parameters=[width("16")]),
+    )
+
+    linked = _link_ad_hoc(
+        [a, b],
+        _ad_hoc("by_name", _port_ref("u0", "s"), _port_ref("u1", "s")),
+        _ad_hoc("by_parameter", _port_ref("u0", "p"), _port_ref("u1", "p")),
+    )
+
+    detail = "which are not compatible: their typeName, typeDefinition or typeParameters differ"
+    assert _scr_6_50(linked) == [
+        f"adHocConnection 'by_name' connects u0/s (unpacked struct) and u1/s (unpacked struct), {detail}",
+        f"adHocConnection 'by_parameter' connects u0/p (unpacked struct) and u1/p (unpacked struct), {detail}",
+    ]
+
+
+def test_scr_6_50_compares_type_parameters_by_value():
+    # 32, written as is on one side and through a component parameter on the other.
+    data_width = ipxact.Parameter(
+        name="DATA_W", value=ipxact.Expression("32"), parameter_id="DATA_W_ID", type="int"
+    )
+    a = _ported_component(
+        "a",
+        _structured_port(
+            "s", packed=False, type_parameters=[ipxact.ModuleParameter(name="WIDTH", value=ipxact.Expression("32"))]
+        ),
+    )
+    b = _ported_component(
+        "b",
+        _structured_port(
+            "s",
+            packed=False,
+            type_parameters=[ipxact.ModuleParameter(name="WIDTH", value=ipxact.Expression("DATA_W_ID"))],
+        ),
+        parameters=[data_width],
+    )
+
+    linked = _link_ad_hoc([a, b], _ad_hoc("c0", _port_ref("u0", "s"), _port_ref("u1", "s")))
+
+    assert _scr_6_50(linked) == []
+
+
+def test_scr_6_50_follows_sub_port_references():
+    inner = ipxact.SubPort(name="inner", structured=_structured(packed=False, type_name="inner_t"))
+    a = _ported_component(
+        "a",
+        _structured_port(
+            "s",
+            packed=False,
+            sub_ports=[ipxact.SubPort(name="valid", wire=ipxact.WirePort(direction=ipxact.Direction.IN)), inner],
+        ),
+    )
+    b = _ported_component("b", _wire_port("w"))
+
+    linked = _link_ad_hoc(
+        [a, b],
+        # the subPort, not the unpacked port containing it, is what is connected.
+        _ad_hoc("to_wire_sub_port", _port_ref("u0", "s", "valid"), _port_ref("u1", "w")),
+        _ad_hoc("to_unpacked_sub_port", _port_ref("u0", "s", "inner"), _port_ref("u1", "w")),
+        # a subPort that does not exist is left to the rules about references.
+        _ad_hoc("to_missing_sub_port", _port_ref("u0", "s", "typo"), _port_ref("u1", "w")),
+    )
+
+    assert _scr_6_50(linked) == [
+        "adHocConnection 'to_unpacked_sub_port' connects u0/s.inner (unpacked struct) and u1/w (wire), "
+        "which are not compatible"
+    ]
+
+
+def test_scr_6_50_ignores_transactional_ports():
+    a = _ported_component(
+        "a", ipxact.Port(name="t", transactional=ipxact.TransactionalPort(initiative=ipxact.Initiative.REQUIRES))
+    )
+    b = _ported_component("b", _structured_port("s", packed=False))
+
+    linked = _link_ad_hoc([a, b], _ad_hoc("c0", _port_ref("u0", "t"), _port_ref("u1", "s")))
+
+    assert _scr_6_50(linked) == []
+
+
+def test_scr_6_50_checks_an_external_port_reference():
+    top = _ported_component("top", _structured_port("s", packed=False), design=TOP_DESIGN)
+    a = _ported_component("a", _wire_port("w"))
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv)],
+        ad_hoc_connections=[_ad_hoc("c0", _port_ref("u0", "w"), ipxact.ExternalPortReference(port_ref="s"))],
+    )
+
+    linked = link(design, _make_library(top, a))
+
+    assert _scr_6_50(linked) == [
+        "adHocConnection 'c0' connects u0/w (wire) and external port s (unpacked struct), which are not compatible"
+    ]
+
+
+def _mapped_bus_interface(name, mode, *port_maps, abstraction=ABS_A):
+    return ipxact.BusInterface(
+        name=name,
+        bus_type=_vlnv_ref(BUS_A),
+        mode=mode,
+        abstraction_types=[
+            ipxact.AbstractionType(
+                abstraction_ref=_vlnv_ref(abstraction),
+                port_maps=[ipxact.PortMap(logical_port=logical, physical_port=physical) for logical, physical in port_maps],
+            )
+        ],
+    )
+
+
+def _link_interconnection(a, b):
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv), _instance("u1", b.vlnv)],
+        interconnections=[_interconnection("ic0", _active_interface("u0", "bif"), _active_interface("u1", "bif"))],
+    )
+    return link(design, _make_library(a, b))
+
+
+def test_scr_6_50_reports_ports_connected_through_an_interconnection():
+    a = _ported_component(
+        "a",
+        _structured_port("data", packed=False),
+        _wire_port("valid"),
+        _wire_port("unmatched"),
+        bus_interfaces=[
+            _mapped_bus_interface(
+                "bif", ipxact.InterfaceMode.INITIATOR, ("DATA", "data"), ("VALID", "valid"), ("ONLY_A", "unmatched")
+            )
+        ],
+    )
+    b = _ported_component(
+        "b",
+        _wire_port("data"),
+        _structured_port("valid"),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("DATA", "data"), ("VALID", "valid"))],
+    )
+
+    linked = _link_interconnection(a, b)
+
+    # VALID connects a wire to a packed struct; ONLY_A is mapped on one side only, so connects nothing.
+    assert _scr_6_50(linked) == [
+        "interconnection 'ic0' connects u0/data (unpacked struct) and u1/data (wire) through logical port "
+        "'DATA', which are not compatible"
+    ]
+    assert [d.location for d in linked.diagnostics if d.rule_id == "SCR 6.50"] == [f"{TOP_DESIGN}/ic0"]
+
+
+def test_scr_6_50_does_not_pair_port_maps_of_different_abstraction_definitions():
+    a = _ported_component(
+        "a",
+        _structured_port("data", packed=False),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.INITIATOR, ("DATA", "data"))],
+    )
+    b = _ported_component(
+        "b",
+        _wire_port("data"),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("DATA", "data"), abstraction=ABS_B)],
+    )
+
+    assert _scr_6_50(_link_interconnection(a, b)) == []
+
+
+def test_scr_6_50_checks_the_ports_behind_a_hier_interface():
+    top = _ported_component(
+        "top",
+        _structured_port("data", packed=False),
+        bus_interfaces=[_mapped_bus_interface("hbif", ipxact.InterfaceMode.TARGET, ("DATA", "data"))],
+        design=TOP_DESIGN,
+    )
+    a = _ported_component(
+        "a",
+        _wire_port("data"),
+        bus_interfaces=[_mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("DATA", "data"))],
+    )
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv)],
+        interconnections=[
+            ipxact.Interconnection(
+                name="ic0",
+                active_interface=_active_interface("u0", "bif"),
+                hier_interfaces=[ipxact.HierInterface(bus_ref="hbif")],
+            )
+        ],
+    )
+
+    linked = link(design, _make_library(top, a))
+
+    assert _scr_6_50(linked) == [
+        "interconnection 'ic0' connects u0/data (wire) and external port data (unpacked struct) through "
+        "logical port 'DATA', which are not compatible"
+    ]
