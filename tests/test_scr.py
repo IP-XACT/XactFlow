@@ -1315,3 +1315,198 @@ def test_scr_6_9_sees_the_ports_of_the_containing_component_from_inside():
         "2 ports drive one port connection equivalence class: u1/o (out), external port in (in, driven from "
         "outside the design); the class holds u1/o, external port in"
     ]
+
+
+# SCR 6.1 to 6.4, 6.12 and 6.19: more port maps against the abstraction definition.
+
+
+def test_scr_6_1_reports_a_logical_port_the_abstraction_definition_does_not_define():
+    a = _ported_component(
+        "a",
+        _directed_port("i", D.IN),
+        _directed_port("j", D.IN),
+        bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR, ("DIN", "i"), ("TYPO", "i"), ("TYPO", "j"))],
+    )
+
+    linked = _link_components(a, documents=[DIRECTIONS])
+
+    assert _rules(linked, "SCR 6.1") == [
+        (
+            "SCR 6.1",
+            f"busInterface 'bif' (initiator) maps logical port 'TYPO', which abstraction definition {ABS_A} "
+            f"does not define",
+        )
+    ]
+
+
+def _transactional_logical(name, on_initiator=None, on_target=None):
+    def on(initiative):
+        return ipxact.TransactionalModeConstraints(initiative=initiative) if initiative else None
+
+    return ipxact.AbstractionPort(
+        logical_name=name,
+        transactional=ipxact.TransactionalAbstractionPort(on_initiator=on(on_initiator), on_target=on(on_target)),
+    )
+
+
+INITIATIVE_RULES = ("SCR 6.2", "SCR 6.3", "SCR 6.4")
+INITIATIVES = _abstraction(
+    _transactional_logical("REQ", on_initiator="requires", on_target="provides"),
+    _transactional_logical("PROV", on_initiator="provides"),
+    _transactional_logical("BOTH", on_initiator="both"),
+)
+
+
+def test_scr_6_2_to_6_4_accept_the_allowed_initiatives():
+    a = _ported_component(
+        "a",
+        _trans_port("r", I.REQUIRES),
+        _trans_port("p", I.PROVIDES),
+        _trans_port("b", I.BOTH),
+        _trans_port("ph", I.PHANTOM),
+        _trans_port("any", I.REQUIRES, all_logical_initiatives_allowed=True),
+        bus_interfaces=[
+            _mapped_bus_interface(
+                "bif", M.INITIATOR, ("REQ", "r"), ("REQ", "b"), ("PROV", "p"), ("PROV", "ph"), ("BOTH", "b"),
+                ("BOTH", "any"),
+            ),
+            _mapped_bus_interface("mirrored", M.MIRRORED_INITIATOR, ("REQ", "p")),  # reversed to provides
+        ],
+    )
+
+    assert _rules(_link_components(a, documents=[INITIATIVES]), *INITIATIVE_RULES) == []
+
+
+def test_scr_6_2_to_6_4_report_a_port_of_another_initiative():
+    a = _ported_component(
+        "a",
+        _trans_port("r", I.REQUIRES),
+        _trans_port("p", I.PROVIDES),
+        bus_interfaces=[
+            _mapped_bus_interface("bif", M.INITIATOR, ("REQ", "p"), ("PROV", "r"), ("BOTH", "r")),
+            _mapped_bus_interface("mirrored", M.MIRRORED_TARGET, ("REQ", "p")),  # provides, reversed to requires
+        ],
+    )
+
+    linked = _link_components(a, documents=[INITIATIVES])
+
+    assert _rules(linked, *INITIATIVE_RULES) == [
+        (
+            "SCR 6.2",
+            f"busInterface 'bif' (initiator) maps logical port 'REQ' to port 'p', whose initiative is provides: "
+            f"abstraction definition {ABS_A} gives 'REQ' initiative requires, so the port shall be requires, "
+            f"both or phantom, or a port with allLogicalInitiativesAllowed",
+        ),
+        (
+            "SCR 6.3",
+            f"busInterface 'bif' (initiator) maps logical port 'PROV' to port 'r', whose initiative is requires: "
+            f"abstraction definition {ABS_A} gives 'PROV' initiative provides, so the port shall be provides, "
+            f"both or phantom, or a port with allLogicalInitiativesAllowed",
+        ),
+        (
+            "SCR 6.3",
+            f"busInterface 'mirrored' (mirroredTarget) maps logical port 'REQ' to port 'p', whose initiative is "
+            f"provides: abstraction definition {ABS_A} gives 'REQ' initiative provides, reversed to requires as "
+            f"the interface is mirrored, so the port shall be requires, both or phantom, or a port with "
+            f"allLogicalInitiativesAllowed",
+        ),
+        (
+            "SCR 6.4",
+            f"busInterface 'bif' (initiator) maps logical port 'BOTH' to port 'r', whose initiative is requires: "
+            f"abstraction definition {ABS_A} gives 'BOTH' initiative both, so the port shall be both or phantom, "
+            f"or a port with allLogicalInitiativesAllowed",
+        ),
+    ]
+
+
+def _width(expression):
+    return ipxact.WireModeConstraints(width=ipxact.Expression(expression))
+
+
+def _sub_port_map(logical_port, physical_port, *sub_ports):
+    port_map = ipxact.PortMap(logical_port=logical_port, physical_port=physical_port)
+    port_map.sub_port_refs = [ipxact.SubPortReference(sub_port_ref=s) for s in sub_ports]
+    return port_map
+
+
+def test_scr_6_12_reports_a_wire_logical_port_mapped_to_a_transactional_or_unpacked_port():
+    abstraction = _abstraction(
+        _logical("WIDE", on_initiator=_width("8"), on_target=_on()),
+        _logical("FREE", on_initiator=_on()),
+    )
+    bif = _mapped_bus_interface(
+        "bif",
+        M.INITIATOR,
+        ("FREE", "t"),  # transactional
+        ("WIDE", "packed"),  # packed: allowed
+        ("FREE", "unpacked"),  # no width: allowed
+        ("WIDE", "unpacked"),
+        ("WIDE", "intf"),
+    )
+    bif.abstraction_types[0].port_maps.append(_sub_port_map("WIDE", "outer", "inner"))
+    monitor = _mapped_bus_interface("mon", M.MONITOR, ("WIDE", "unpacked"))
+    monitor.monitor = ipxact.MonitorInterface(interface_mode=M.TARGET)  # WIDE has no width on targets
+    a = _ported_component(
+        "a",
+        _trans_port("t"),
+        _structured_port("packed", sub_ports=[ipxact.SubPort(name="x", wire=_vector_wire(7, 0))]),
+        _structured_port("unpacked", packed=False),
+        _structured_port("intf", struct_type="interface", packed=False),
+        _structured_port(
+            "outer", sub_ports=[ipxact.SubPort(name="inner", structured=_structured(packed=False))]
+        ),
+        bus_interfaces=[bif, monitor],
+    )
+
+    assert [m for _, m in _rules(_link_components(a, documents=[abstraction]), "SCR 6.12")] == [
+        "busInterface 'bif' (initiator) maps wire logical port 'FREE' to port 't', which is transactional",
+        f"busInterface 'bif' (initiator) maps wire logical port 'WIDE' to port 'unpacked', an unpacked struct, "
+        f"though abstraction definition {ABS_A} gives 'WIDE' a width",
+        f"busInterface 'bif' (initiator) maps wire logical port 'WIDE' to port 'intf', an interface, though "
+        f"abstraction definition {ABS_A} gives 'WIDE' a width",
+        f"busInterface 'bif' (initiator) maps wire logical port 'WIDE' to port 'outer.inner', an unpacked "
+        f"struct, though abstraction definition {ABS_A} gives 'WIDE' a width",
+    ]
+
+
+def _ranged_map(logical_port, physical_port, left, right):
+    port_map = ipxact.PortMap(logical_port=logical_port, physical_port=physical_port)
+    port_map.logical_range = _bound(ipxact.Range, left, right)
+    return port_map
+
+
+def test_scr_6_19_reports_a_logical_range_outside_the_width():
+    abstraction = _abstraction(_logical("DATA", on_initiator=_width("8")), _logical("FREE", on_initiator=_on()))
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0].port_maps = [
+        _ranged_map("DATA", "d", 7, 0),
+        _ranged_map("DATA", "d", 8, 1),
+        _ranged_map("FREE", "d", 31, 0),  # no width: no constraint
+    ]
+    a = _ported_component("a", _vector_port("d", 7, 0), bus_interfaces=[bif])
+
+    assert _rules(_link_components(a, documents=[abstraction]), "SCR 6.19") == [
+        (
+            "SCR 6.19",
+            f"busInterface 'bif' (initiator) maps range [8:1] of logical port 'DATA', which abstraction "
+            f"definition {ABS_A} gives a width of 8: the range shall be within [7:0]",
+        )
+    ]
+
+
+def test_scr_6_19_uses_the_values_the_abstraction_ref_configures():
+    # The width is the abstraction definition's WIDTH, set to 32 by the abstractionRef.
+    abstraction = _abstraction(_logical("DATA", on_initiator=_width("WIDTH_ID")))
+    abstraction.parameters = [
+        ipxact.Parameter(name="WIDTH", value=ipxact.Expression("8"), parameter_id="WIDTH_ID", type="int")
+    ]
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0] = ipxact.AbstractionType(
+        abstraction_ref=ipxact.VLNVRef(
+            ABS_A.vendor, ABS_A.library, ABS_A.name, ABS_A.version, config_element_values={"WIDTH_ID": ipxact.Expression("32")}
+        ),
+        port_maps=[_ranged_map("DATA", "d", 31, 0)],
+    )
+    a = _ported_component("a", _vector_port("d", 31, 0), bus_interfaces=[bif])
+
+    assert _rules(_link_components(a, documents=[abstraction]), "SCR 6.19") == []

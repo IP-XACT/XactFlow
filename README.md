@@ -145,15 +145,15 @@ evaluate(register.size, resolve_parameter=resolve)          # an ipxact.Expressi
 
 Annex B of the standard defines 281 SCRs in 15 tables. All are registered in `xactflow.SCR`,
 one module per table, with their id, name and text as written in the standard (without its
-"See also" references). 26 have a check today: SCR 1.2, 1.5, 1.9, 2.1 to 2.10, 2.17, 6.5 to
-6.9, 6.22, 6.24, 6.50, 6.57 to 6.59 and 13.5.
+"See also" references). 32 have a check today: SCR 1.2, 1.5, 1.9, 2.1 to 2.10, 2.17, 6.1 to
+6.9, 6.12, 6.19, 6.22, 6.24, 6.50, 6.57 to 6.59 and 13.5.
 The others are placeholders that report nothing.
 
 ```python
 from xactflow import SCR
 
 len(SCR.all_rules())                                # 281
-[r.id for r in SCR.all_rules() if r.implemented]    # the 26 rules with a check
+[r.id for r in SCR.all_rules() if r.implemented]    # the 32 rules with a check
 ```
 
 `SCR.run_single_doc_checks(document)` and `SCR.run_post_config_checks(linked)` can be called on
@@ -218,7 +218,7 @@ The plugins above were written for the previous API, where `import_` returned an
 
 ## Limitations and plans
 
-- **255 of the 281 SCRs have no check yet.** Next: the single-file rules, and the
+- **249 of the 281 SCRs have no check yet.** Next: the single-file rules, and the
   overlap/alignment rules, which can now use `evaluate()`.
 - **Monitor connections are not checked.** `link()` resolves them, but a broken reference is
   dropped without a message.
