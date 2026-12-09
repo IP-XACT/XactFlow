@@ -1,18 +1,21 @@
 """IEEE 1685-2022 Annex B, Table B.1: Cross-references and VLNVs (43 rules, SCR 1.1-1.43).
 
-SCR 1.2, SCR 1.5 and SCR 1.9 are implemented, exercised by link.resolver. Every other rule in
-this table is registered via stub() so it is tracked and discoverable through
+SCR 1.2, SCR 1.5, SCR 1.9 and SCR 1.42 are implemented, exercised by link.resolver. Every other
+rule in this table is registered via stub() so it is tracked and discoverable through
 SCR.all_rules(), with no check logic yet.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Dict, Iterator, List, Set, Tuple
+
+import ipxact
 
 from ..diagnostics import Diagnostic, Severity
 from .registry import rule, stub
 
 if TYPE_CHECKING:
+    from ..library import Library
     from ..link.model import LinkedDesign
 
 
@@ -77,8 +80,12 @@ def _check_component_ref_is_component(linked: "LinkedDesign") -> Iterator[Diagno
     ),
 )
 def _check_bus_interface_vlnv_refs_exist(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked for the bus interfaces of the instances' components and of the component containing
+    the design (LinkedDesign.component), whose bus interfaces the hierInterfaces connect."""
     # once per component, not per instance: the reference is in the component's file.
     components = {instance.component_vlnv: instance.component for instance in linked.instances.values()}
+    if linked.component is not None:
+        components.setdefault(linked.component.vlnv, linked.component)
     for component_vlnv, component in components.items():
         for bus_interface in component.bus_interfaces:
             bus_vlnv = bus_interface.bus_type.vlnv
@@ -143,19 +150,26 @@ stub(
 )
 def _check_design_ref_is_design(linked: "LinkedDesign") -> Iterator[Diagnostic]:
     """Checked for the linked design configuration and the designInstantiations of the component
-    containing the design (LinkedDesign.component)."""
+    containing the design (LinkedDesign.component) and of the instances' components, once per
+    component: the designs of the hierarchy one level down."""
     references = []
     configuration = linked.design_configuration
     if configuration is not None and configuration.design_ref is not None:
         references.append(
             (f"designConfiguration {configuration.vlnv}", str(configuration.vlnv), configuration.design_ref.vlnv)
         )
-    if linked.component is not None and linked.component.model is not None:
-        for instantiation in linked.component.model.design_instantiations:
+    components = [linked.component] if linked.component is not None else []
+    components += {instance.component_vlnv: instance.component for instance in linked.instances.values()}.values()
+    seen = set()
+    for component in components:
+        if component.vlnv in seen or component.model is None:
+            continue
+        seen.add(component.vlnv)
+        for instantiation in component.model.design_instantiations:
             references.append(
                 (
-                    f"component {linked.component.vlnv} designInstantiation '{instantiation.name}'",
-                    f"{linked.component.vlnv}/{instantiation.name}",
+                    f"component {component.vlnv} designInstantiation '{instantiation.name}'",
+                    f"{component.vlnv}/{instantiation.name}",
                     instantiation.design_ref.vlnv,
                 )
             )
@@ -608,7 +622,48 @@ stub(
     ),
 )
 
-stub(
+def _hierarchy_children(
+    library: "Library", root: ipxact.Design, kind: str, vlnv: ipxact.VLNV
+) -> Iterator[Tuple[str, str, ipxact.VLNV]]:
+    """The documents a design-hierarchy document refers to by VLNV, as (step text, kind, VLNV): a
+    design's component instances, and the design each hierarchical view of a component
+    instantiates, through its designInstantiationRef or, without one, through the design
+    configuration of its designConfigurationInstantiationRef (6.15.1.2, as link() reads it). The
+    root design is used as given, as it need not be in the library. A document missing from the
+    library has none: other rules report it.
+    """
+    if kind == "design":
+        design = root if vlnv == root.vlnv else library.get_design(vlnv)
+        for instance in design.component_instances if design is not None else []:
+            yield f"instance '{instance.instance_name}' of component", "component", instance.component_ref.vlnv
+        return
+    if kind == "designConfiguration":
+        configuration = library.get_design_configuration(vlnv)
+        if configuration is not None and configuration.design_ref is not None:
+            yield "design", "design", configuration.design_ref.vlnv
+        return
+    component = library.get_component(vlnv)
+    model = component.model if component is not None else None
+    if model is None:
+        return
+    design_instantiations = {i.name: i for i in model.design_instantiations}
+    configuration_instantiations = {i.name: i for i in model.design_configuration_instantiations}
+    for view in model.views:
+        if view.design_instantiation_ref is not None:
+            design_instantiation = design_instantiations.get(view.design_instantiation_ref)
+            if design_instantiation is not None:
+                yield f"view '{view.name}': design", "design", design_instantiation.design_ref.vlnv
+        elif view.design_configuration_instantiation_ref is not None:
+            configuration_instantiation = configuration_instantiations.get(view.design_configuration_instantiation_ref)
+            if configuration_instantiation is not None:
+                yield (
+                    f"view '{view.name}': design configuration",
+                    "designConfiguration",
+                    configuration_instantiation.design_configuration_ref.vlnv,
+                )
+
+
+@rule(
     id="SCR 1.42",
     table="B.1",
     name="nonCircularVLNVReferences",
@@ -616,6 +671,43 @@ stub(
     post_config=True,
     description="VLNV references in a design hierarchy shall not lead to circular referencing.",
 )
+def _check_hierarchy_not_circular(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Walks the design hierarchy below the linked design, depth first, through the library
+    (_hierarchy_children), and reports each reference back to a document on the path to it, once
+    for each loop. Every hierarchical view counts, not only the one a design configuration
+    selects: the references are circular either way.
+    """
+    library = linked.library
+    path: List[Tuple[str, str, ipxact.VLNV]] = []  # (step text, kind, VLNV) from the linked design
+    on_path: Dict[Tuple[str, ipxact.VLNV], int] = {}
+    done: Set[Tuple[str, ipxact.VLNV]] = set()
+    loops: List[str] = []
+
+    def visit(step: str, kind: str, vlnv: ipxact.VLNV) -> None:
+        key = (kind, vlnv)
+        if key in on_path:
+            steps = path[on_path[key] :] + [(step, kind, vlnv)]
+            loops.append(" -> ".join(f"{text} {v}" for text, _, v in steps))
+            return
+        if key in done:
+            return
+        on_path[key] = len(path)
+        path.append((step, kind, vlnv))
+        for child in _hierarchy_children(library, linked.design, kind, vlnv):
+            visit(*child)
+        path.pop()
+        del on_path[key]
+        done.add(key)
+
+    visit("design", "design", linked.vlnv)
+    for loop in loops:
+        yield Diagnostic(
+            message=f"the design hierarchy refers back to itself: {loop}",
+            severity=Severity.ERROR,
+            location=str(linked.vlnv),
+            rule_id="SCR 1.42",
+            rule_name="nonCircularVLNVReferences",
+        )
 
 stub(
     id="SCR 1.43",

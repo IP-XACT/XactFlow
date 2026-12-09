@@ -1,7 +1,8 @@
 """IEEE 1685-2022 Annex B, Table B.6: Ports (59 rules, SCR 6.1-6.59).
 
-SCR 6.1 to 6.9, 6.12, 6.19, 6.22, 6.24 and 6.50, exercised by link.resolver, and SCR 6.57 to
-6.59 are implemented. Every other rule in this table is registered via stub() so it is tracked and
+SCR 6.1 to 6.9, 6.12, 6.13, 6.19, 6.20, 6.22, 6.24, 6.25, 6.33 and 6.50, exercised by
+link.resolver, and SCR 6.18, 6.20, 6.23 and 6.57 to 6.59, checked on each document, are
+implemented. Every other rule in this table is registered via stub() so it is tracked and
 discoverable through SCR.all_rules(), with no check logic yet.
 """
 
@@ -1101,7 +1102,7 @@ def _check_logical_wire_port_mapped_to_wire_or_structured(linked: "LinkedDesign"
         )
 
 
-stub(
+@rule(
     id="SCR 6.13",
     table="B.6",
     name="LogicalTransToPhysicalTrans",
@@ -1114,6 +1115,29 @@ stub(
         "component port."
     ),
 )
+def _check_logical_transactional_port_mapped_to_transactional(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked once per component of the design (see _port_maps); abstractor interfaces are not.
+    A logicalTieOff, or a physical port or subPort that does not resolve, is left to the other
+    rules (see _port_map_element). A subPort is never transactional."""
+    for mapped in _port_maps(linked):
+        logical_port = mapped.logical_port
+        if logical_port is None or logical_port.transactional is None:
+            continue
+        element = _port_map_element(_ports_by_name(mapped.component), mapped.port_map)
+        if element is None or element.transactional is not None:
+            continue
+        kind = "a wire port" if element.wire is not None else "a structured port"
+        yield Diagnostic(
+            message=(
+                f"{mapped.interface} maps transactional logical port '{logical_port.logical_name}' "
+                f"to port '{element.path}', which is {kind}, not a transactional port"
+            ),
+            severity=Severity.ERROR,
+            location=mapped.location,
+            rule_id="SCR 6.13",
+            rule_name="LogicalTransToPhysicalTrans",
+        )
+
 
 stub(
     id="SCR 6.14",
@@ -1168,7 +1192,8 @@ stub(
     description="The range of a physicalPort shall be a subset of the range of the referenced port in the component’s model element.",
 )
 
-stub(
+
+@rule(
     id="SCR 6.18",
     table="B.6",
     name="LogicalRangeMatchesPhysical",
@@ -1176,6 +1201,52 @@ stub(
     post_config=False,
     description="Within any portMap, the sizes of the ranges of the physicalPort and the logicalPort shall be equal.",
 )
+def _check_logical_range_matches_physical(document: object) -> Iterator[Diagnostic]:
+    """A single-document check, so the sizes are worked out with the parameters' default values:
+    the logical range with those of the component and of the bus interface, as for SCR 6.19, and
+    the physical side with those of the component and of the port. The physical side is the
+    (sub)port the port map names, or what its partSelect selects, counted as for SCR 6.24
+    (_bit_count). A port map without a logicalRange takes the size of its physical side (B.1.7 b).
+    Left out when either size is not known: a logicalTieOff, a physical port or subPort that does
+    not resolve, a transactional port, or an expression that does not evaluate.
+    """
+    if not isinstance(document, ipxact.Component):
+        return
+    ports = _ports_by_name(document)
+    for bus_interface in document.bus_interfaces:
+        logical_parameters = list(document.parameters) + list(bus_interface.parameters)
+        for abstraction_type in bus_interface.abstraction_types:
+            for port_map in abstraction_type.port_maps:
+                logical_range = port_map.logical_range
+                port = ports.get(port_map.physical_port) if port_map.physical_port is not None else None
+                if logical_range is None or port is None:
+                    continue
+                physical = _connected_port(
+                    list(document.parameters), port, port_map.sub_port_refs, port_map.part_select, None
+                )
+                physical_bits = _bit_count(physical) if physical is not None else None
+                left = _integer(logical_range.left, logical_parameters)
+                right = _integer(logical_range.right, logical_parameters)
+                if physical_bits is None or left is None or right is None:
+                    continue
+                logical_bits = abs(left - right) + 1
+                if logical_bits == physical_bits:
+                    continue
+                path = ".".join([port.name] + [r.sub_port_ref for r in port_map.sub_port_refs])
+                selected = " part of" if port_map.part_select is not None else ""
+                yield Diagnostic(
+                    message=(
+                        f"busInterface '{bus_interface.name}' ({bus_interface.mode.value}) maps logical "
+                        f"range [{left}:{right}] of logical port '{port_map.logical_port}' "
+                        f"({logical_bits} bits) to{selected} port '{path}' ({physical_bits} bits): the "
+                        f"sizes shall be equal"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{document.vlnv}/{bus_interface.name}",
+                    rule_id="SCR 6.18",
+                    rule_name="LogicalRangeMatchesPhysical",
+                )
+
 
 @rule(
     id="SCR 6.19",
@@ -1227,7 +1298,60 @@ def _check_logical_range_within_width(linked: "LinkedDesign") -> Iterator[Diagno
         )
 
 
-stub(
+def _overlapping_logical_bits(
+    component: ipxact.Component, parameters: List[ipxact.Parameter]
+) -> Iterator[Tuple[ipxact.BusInterface, str, Tuple[int, int], Tuple[int, int]]]:
+    """For SCR 6.20: each port map of `component` that maps logical bits an earlier port map of the
+    same abstractionType already maps, as (bus interface, logical port, the earlier bits, its bits).
+    The bits are worked out with `parameters`, the component's, and the bus interface's: a port
+    map's logicalRange, or [n-1:0] for the n bits of its physical side (B.1.7 b). A port map whose
+    bits are not known is left out. Each abstractionType is checked on its own, as each maps the
+    ports for its own views. An informative port map counts: the rule speaks of every logicalPort
+    element.
+    """
+    ports = _ports_by_name(component)
+    for bus_interface in component.bus_interfaces:
+        logical_parameters = parameters + list(bus_interface.parameters)
+        for abstraction_type in bus_interface.abstraction_types:
+            mapped: Dict[str, List[Tuple[int, int]]] = {}
+            for port_map in abstraction_type.port_maps:
+                bits: Optional[Tuple[int, int]] = None
+                if port_map.logical_range is not None:
+                    left = _integer(port_map.logical_range.left, logical_parameters)
+                    right = _integer(port_map.logical_range.right, logical_parameters)
+                    if left is not None and right is not None:
+                        bits = (left, right)
+                else:
+                    port = ports.get(port_map.physical_port) if port_map.physical_port is not None else None
+                    physical = (
+                        _connected_port(parameters, port, port_map.sub_port_refs, port_map.part_select, None)
+                        if port is not None
+                        else None
+                    )
+                    count = _bit_count(physical) if physical is not None else None
+                    if count is not None:
+                        bits = (count - 1, 0)
+                if bits is None:
+                    continue
+                low, high = min(bits), max(bits)
+                for earlier in mapped.get(port_map.logical_port, []):
+                    if min(earlier) <= high and low <= max(earlier):
+                        yield bus_interface, port_map.logical_port, earlier, bits
+                        break
+                mapped.setdefault(port_map.logical_port, []).append(bits)
+
+
+def _logical_bits_message(
+    bus_interface: ipxact.BusInterface, logical_port: str, earlier: Tuple[int, int], bits: Tuple[int, int]
+) -> str:
+    return (
+        f"busInterface '{bus_interface.name}' ({bus_interface.mode.value}) maps bits "
+        f"[{bits[0]}:{bits[1]}] of logical port '{logical_port}', which overlap bits "
+        f"[{earlier[0]}:{earlier[1]}] it already maps: a logical bit shall be mapped only once"
+    )
+
+
+@rule(
     id="SCR 6.20",
     table="B.6",
     name="LogicalBitsMappedOnlyOnce",
@@ -1239,6 +1363,43 @@ stub(
         "abstraction definition port, their ranges shall not overlap."
     ),
 )
+def _check_logical_bits_mapped_once(subject: object) -> Iterator[Diagnostic]:
+    """Given a component, checked with its parameters' default values. Given a linked design,
+    checked again for each instance with the values its configurableElementValues give (B.2), so
+    a port map that overlaps only in the instance's configuration is caught. The component
+    containing the design keeps its own values, so it is left to the check of its own document.
+    See _overlapping_logical_bits.
+    """
+    from ..link.model import LinkedDesign  # not at the top: xactflow.link imports xactflow.SCR
+
+    if isinstance(subject, ipxact.Component):
+        for bus_interface, logical_port, earlier, bits in _overlapping_logical_bits(
+            subject, list(subject.parameters)
+        ):
+            yield Diagnostic(
+                message=_logical_bits_message(bus_interface, logical_port, earlier, bits),
+                severity=Severity.ERROR,
+                location=f"{subject.vlnv}/{bus_interface.name}",
+                rule_id="SCR 6.20",
+                rule_name="LogicalBitsMappedOnlyOnce",
+            )
+    elif isinstance(subject, LinkedDesign):
+        for name, instance in subject.instances.items():
+            parameters = _configured_parameters(subject, name)
+            for bus_interface, logical_port, earlier, bits in _overlapping_logical_bits(
+                instance.component, parameters
+            ):
+                yield Diagnostic(
+                    message=(
+                        f"component instance '{name}': "
+                        f"{_logical_bits_message(bus_interface, logical_port, earlier, bits)}"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{subject.vlnv}/{name}",
+                    rule_id="SCR 6.20",
+                    rule_name="LogicalBitsMappedOnlyOnce",
+                )
+
 
 stub(
     id="SCR 6.21",
@@ -1299,7 +1460,7 @@ def _check_transactional_port_connections(linked: "LinkedDesign") -> Iterator[Di
         )
 
 
-stub(
+@rule(
     id="SCR 6.23",
     table="B.6",
     name="CantDriveOutputPort",
@@ -1307,6 +1468,24 @@ stub(
     post_config=True,
     description="A wire port with a direction of out shall not have a driver element.",
 )
+def _check_output_port_has_no_driver(subject: object) -> Iterator[Diagnostic]:
+    """Checked on each component document. A port's direction and drivers are not configurable,
+    so the linked design adds nothing. The rule speaks of wire ports, so the wire subPorts of a
+    structured port are not checked.
+    """
+    if not isinstance(subject, ipxact.Component) or subject.model is None:
+        return
+    for port in subject.model.ports:
+        if port.wire is None or port.wire.direction is not ipxact.Direction.OUT or not port.wire.drivers:
+            continue
+        yield Diagnostic(
+            message=f"port '{port.name}' has direction out, but has a driver element",
+            severity=Severity.ERROR,
+            location=f"{subject.vlnv}/{port.name}",
+            rule_id="SCR 6.23",
+            rule_name="CantDriveOutputPort",
+        )
+
 
 @rule(
     id="SCR 6.24",
@@ -1351,7 +1530,7 @@ def _check_ad_hoc_port_widths_match(linked: "LinkedDesign") -> Iterator[Diagnost
             )
 
 
-stub(
+@rule(
     id="SCR 6.25",
     table="B.6",
     name="TiedValueDefaultHasDefault",
@@ -1359,6 +1538,38 @@ stub(
     post_config=False,
     description="All ports references in an ad hoc connection that has a tiedValue of default shall have a default value defined.",
 )
+def _check_tied_default_has_default(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """A wire (sub)port has a default value when one of its drivers has a defaultValue: a
+    clockDriver or a singleShotDriver gives none. A structured or transactional (sub)port has no
+    drivers of its own and is left to other rules, as is a reference that does not resolve.
+    """
+    for ad_hoc, ports in _ad_hoc_ports(linked):
+        if ad_hoc.tied_value is None or ad_hoc.tied_value.value.strip() != "default":
+            continue
+        for port in ports:
+            if port.wire is None:
+                continue
+            drivers = port.wire.drivers
+            if any(driver.default_value is not None for driver in drivers):
+                continue
+            why = (
+                "it has no driver"
+                if not drivers
+                else "its driver is a clockDriver or singleShotDriver, not a defaultValue"
+                if len(drivers) == 1
+                else "none of its drivers has a defaultValue"
+            )
+            yield Diagnostic(
+                message=(
+                    f"adHocConnection '{ad_hoc.name}' ties {port.label} to its default value "
+                    f"(tiedValue default), but {why}"
+                ),
+                severity=Severity.ERROR,
+                location=f"{linked.vlnv}/{ad_hoc.name}",
+                rule_id="SCR 6.25",
+                rule_name="TiedValueDefaultHasDefault",
+            )
+
 
 stub(
     id="SCR 6.26",
@@ -1427,7 +1638,21 @@ stub(
     ),
 )
 
-stub(
+
+def _connecting_logical_ports(abstraction_type: ipxact.AbstractionType, excluded: FrozenSet[str]) -> FrozenSet[str]:
+    """The logical ports the port maps of `abstraction_type` map, for SCR 6.33. An informative port
+    map connects nothing (6.7.3.2 d), and neither does one of a physical port the interface excludes
+    (excludePort: treated as if it were not in the port maps, 7.4.2). A logicalTieOff maps its
+    logical port.
+    """
+    return frozenset(
+        port_map.logical_port
+        for port_map in abstraction_type.port_maps
+        if not port_map.is_informative and port_map.physical_port not in excluded
+    )
+
+
+@rule(
     id="SCR 6.33",
     table="B.6",
     name="matchPorts",
@@ -1439,6 +1664,53 @@ stub(
         "only be connected to a bus-interface which maps this same port."
     ),
 )
+def _check_match_ports(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked for every two interfaces of an interconnection, hierInterfaces included: a logical
+    port with match that one maps, in an abstractionType whose abstraction definition is in the
+    library, shall be mapped by the other, in any of its abstractionTypes. Ports are matched by
+    logical name, so the two need not reference the same abstraction definition. Monitor
+    interconnections and abstractor interfaces are not checked.
+    """
+    for interconnection in linked.interconnections:
+        ends = [
+            (
+                f"bus interface '{e.bus_interface.name}' of component instance '{e.instance.instance_name}'",
+                e.bus_interface,
+                frozenset(p.value for p in getattr(e.source, "exclude_ports", [])),
+            )
+            for e in interconnection.endpoints
+        ] + [
+            (f"hierInterface '{h.bus_interface.name}'", h.bus_interface, frozenset())
+            for h in interconnection.hier_interfaces
+        ]
+        mapped = [
+            frozenset().union(*(_connecting_logical_ports(t, excluded) for t in bus_interface.abstraction_types))
+            for _, bus_interface, excluded in ends
+        ]
+        reported = set()
+        for i, (label, bus_interface, excluded) in enumerate(ends):
+            for abstraction_type in bus_interface.abstraction_types:
+                definition = linked.library.get_abstraction_definition(abstraction_type.abstraction_ref.vlnv)
+                if definition is None:
+                    continue  # SCR 1.2's to report
+                matched = {p.logical_name for p in definition.ports if p.match}
+                for logical_port in sorted(matched & _connecting_logical_ports(abstraction_type, excluded)):
+                    for j, (other_label, _, _) in enumerate(ends):
+                        if j == i or logical_port in mapped[j] or (i, j, logical_port) in reported:
+                            continue
+                        reported.add((i, j, logical_port))
+                        yield Diagnostic(
+                            message=(
+                                f"interconnection '{interconnection.name}' connects {label}, which maps "
+                                f"logical port '{logical_port}', to {other_label}, which does not, but "
+                                f"abstraction definition {definition.vlnv} sets match on '{logical_port}'"
+                            ),
+                            severity=Severity.ERROR,
+                            location=f"{linked.vlnv}/{interconnection.name}",
+                            rule_id="SCR 6.33",
+                            rule_name="matchPorts",
+                        )
+
 
 stub(
     id="SCR 6.34",

@@ -377,3 +377,42 @@ def test_scr_1_5_reports_design_refs_that_are_not_designs():
         "component example.org:ip:top:1.0 designInstantiation 'missing' designRef does not resolve to "
         "a design: no document with VLNV example.org:soc:gone:1.0 was found in the library",
     ]
+
+
+def test_scr_1_5_checks_the_design_refs_of_the_instances_components_once_each():
+    gone = ipxact.VLNV("example.org", "soc", "gone", "1.0")
+    sub = _component("sub", design=gone)  # a hierarchical component whose design is missing
+    top = _component("top", design=TOP_DESIGN)
+
+    linked = link(_design([_instance("s0", sub), _instance("s1", sub)]), _make_library(sub, top))
+
+    assert [(d.message, d.location) for d in _rule(linked, "SCR 1.5")] == [
+        (
+            "component example.org:ip:sub:1.0 designInstantiation 'rtl_design' designRef does not resolve to a "
+            "design: no document with VLNV example.org:soc:gone:1.0 was found in the library",
+            "example.org:ip:sub:1.0/rtl_design",
+        )
+    ]
+
+
+def test_scr_1_2_checks_the_bus_interfaces_of_the_containing_component():
+    top_bif = _bus_interface("bif", M.TARGET, BUS_B)  # BUS_B is not in the library
+    top_bif.abstraction_types = [
+        ipxact.AbstractionType(abstraction_ref=ipxact.VLNVRef("example.org", "bus", "missing_rtl", "1.0"))
+    ]
+    top = _component("top", top_bif, design=TOP_DESIGN)
+
+    linked = link(_design([]), _make_library(_bus_definition(BUS_A), top))
+
+    assert [(d.message, d.location) for d in _rule(linked, "SCR 1.2")] == [
+        (
+            "busInterface 'bif' busType references VLNV example.org:bus:bus_b:1.0, which does not resolve to a "
+            "busDefinition in the library",
+            "example.org:ip:top:1.0/bif",
+        ),
+        (
+            "busInterface 'bif' abstractionRef references VLNV example.org:bus:missing_rtl:1.0, which does not "
+            "resolve to an abstractionDefinition in the library",
+            "example.org:ip:top:1.0/bif",
+        ),
+    ]

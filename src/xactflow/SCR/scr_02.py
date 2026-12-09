@@ -1,8 +1,9 @@
 """IEEE 1685-2022 Annex B, Table B.2: Interconnections (19 rules, SCR 2.1-2.19).
 
-SCR 2.1 through SCR 2.10 and SCR 2.17 are implemented, exercised by link.resolver. Every other
-rule in this table is registered via stub() so it is tracked and discoverable through
-SCR.all_rules(), with no check logic yet.
+SCR 2.1 through SCR 2.10, SCR 2.15, SCR 2.17 and SCR 2.19 are implemented, exercised by
+link.resolver and, for SCR 2.19 on each component, by Library. Every other rule in this table is
+registered via stub() so it is tracked and discoverable through SCR.all_rules(), with no check
+logic yet.
 """
 
 from __future__ import annotations
@@ -456,7 +457,8 @@ stub(
     ),
 )
 
-stub(
+
+@rule(
     id="SCR 2.15",
     table="B.2",
     name="ConnectionRequired",
@@ -468,6 +470,30 @@ stub(
         "in an interconnection of the design."
     ),
 )
+def _check_connection_required(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    used = {
+        (end.instance.instance_name, end.bus_interface.name)
+        for interconnection in linked.interconnections
+        for end in interconnection.endpoints
+    }
+    for instance in linked.instances.values():
+        for bus_interface in instance.component.bus_interfaces:
+            if not bus_interface.connection_required:
+                continue
+            if (instance.instance_name, bus_interface.name) in used:
+                continue
+            yield Diagnostic(
+                message=(
+                    f"bus interface '{bus_interface.name}' of component instance "
+                    f"'{instance.instance_name}' has connectionRequired set to true, but no "
+                    f"interconnection of the design includes it"
+                ),
+                severity=Severity.ERROR,
+                location=f"{linked.vlnv}/{instance.instance_name}",
+                rule_id="SCR 2.15",
+                rule_name="ConnectionRequired",
+            )
+
 
 stub(
     id="SCR 2.16",
@@ -536,7 +562,8 @@ stub(
     ),
 )
 
-stub(
+
+@rule(
     id="SCR 2.19",
     table="B.2",
     name="physicalPortExists",
@@ -547,3 +574,25 @@ stub(
         "component ports referenced by physicalPort elements exist."
     ),
 )
+def _check_physical_ports_exist(document: object) -> Iterator[Diagnostic]:
+    """Every port map is checked, an informative one too: it names a port of the component even
+    though it connects nothing. A port map with a logicalTieOff names no physical port."""
+    if not isinstance(document, ipxact.Component):
+        return
+    ports = {port.name for port in document.model.ports} if document.model is not None else set()
+    for bus_interface in document.bus_interfaces:
+        for abstraction_type in bus_interface.abstraction_types:
+            for port_map in abstraction_type.port_maps:
+                if port_map.physical_port is None or port_map.physical_port in ports:
+                    continue
+                yield Diagnostic(
+                    message=(
+                        f"bus interface '{bus_interface.name}' maps logical port "
+                        f"'{port_map.logical_port}' to physical port '{port_map.physical_port}', "
+                        f"which the component does not have"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{document.vlnv}/{bus_interface.name}",
+                    rule_id="SCR 2.19",
+                    rule_name="physicalPortExists",
+                )
