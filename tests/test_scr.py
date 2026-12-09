@@ -108,6 +108,77 @@ def test_scr_1_2_is_reported_once_per_component_not_per_instance():
     assert [d.location for d in scr_1_2] == ["example.org:ip:orphan:1.0/bif"] * 2  # busType, abstractionRef
 
 
+def _hierarchical(name, design_vlnv=None, configuration_vlnv=None):
+    """A component with a view 'hier' instantiating design_vlnv, or design configuration
+    configuration_vlnv."""
+    model = ipxact.Model(views=[ipxact.View(name="hier")])
+    if design_vlnv is not None:
+        model.views[0].design_instantiation_ref = "hier_design"
+        model.design_instantiations = [ipxact.DesignInstantiation("hier_design", _vlnv_ref(design_vlnv))]
+    else:
+        model.views[0].design_configuration_instantiation_ref = "hier_configuration"
+        model.design_configuration_instantiations = [
+            ipxact.DesignConfigurationInstantiation("hier_configuration", _vlnv_ref(configuration_vlnv))
+        ]
+    return ipxact.Component(vlnv=ipxact.VLNV("example.org", "ip", name, "1.0"), model=model)
+
+
+def _scr_1_42(linked):
+    return [(d.message, d.location) for d in linked.diagnostics if d.rule_id == "SCR 1.42"]
+
+
+def test_scr_1_42_reports_a_hierarchy_that_refers_back_to_the_linked_design():
+    # The linked design is not in the library, as with a file given to the CLI.
+    top = ipxact.VLNV("example.org", "soc", "top", "1.0")
+    b_design = ipxact.VLNV("example.org", "soc", "b_design", "1.0")
+    c = _hierarchical("c", top)
+    b = _hierarchical("b", b_design)
+    library = _make_library(c, b, _design(b_design, [_instance("u1", c.vlnv)], []))
+
+    linked = link(_design(top, [_instance("u0", b.vlnv)], []), library)
+
+    assert _scr_1_42(linked) == [
+        (
+            "the design hierarchy refers back to itself: design example.org:soc:top:1.0 -> instance 'u0' of "
+            "component example.org:ip:b:1.0 -> view 'hier': design example.org:soc:b_design:1.0 -> instance 'u1' "
+            "of component example.org:ip:c:1.0 -> view 'hier': design example.org:soc:top:1.0",
+            "example.org:soc:top:1.0",
+        )
+    ]
+
+
+def test_scr_1_42_reports_each_loop_below_once_and_accepts_a_component_used_twice():
+    top = ipxact.VLNV("example.org", "soc", "top", "1.0")
+    a_design = ipxact.VLNV("example.org", "soc", "a_design", "1.0")
+    b_design = ipxact.VLNV("example.org", "soc", "b_design", "1.0")
+    b_configuration = ipxact.VLNV("example.org", "soc", "b_configuration", "1.0")
+    leaf = _component(ipxact.VLNV("example.org", "ip", "leaf", "1.0"))
+    a = _hierarchical("a", a_design)  # instantiated twice, a hierarchy without loops
+    b = _hierarchical("b", configuration_vlnv=b_configuration)  # its design instantiates b
+    library = _make_library(
+        leaf,
+        a,
+        b,
+        _design(a_design, [_instance("l0", leaf.vlnv)], []),
+        _design(b_design, [_instance("self", b.vlnv)], []),
+        ipxact.DesignConfiguration(vlnv=b_configuration, design_ref=_vlnv_ref(b_design)),
+    )
+    design = _design(
+        top, [_instance("u0", a.vlnv), _instance("u1", a.vlnv), _instance("u2", b.vlnv), _instance("u3", b.vlnv)], []
+    )
+
+    linked = link(design, library)
+
+    assert _scr_1_42(linked) == [
+        (
+            "the design hierarchy refers back to itself: instance 'u2' of component example.org:ip:b:1.0 -> view "
+            "'hier': design configuration example.org:soc:b_configuration:1.0 -> design "
+            "example.org:soc:b_design:1.0 -> instance 'self' of component example.org:ip:b:1.0",
+            "example.org:soc:top:1.0",
+        )
+    ]
+
+
 def test_scr_2_1_reports_bus_ref_typo_on_an_otherwise_resolved_instance():
     a_vlnv = ipxact.VLNV("example.org", "ip", "a", "1.0")
     b_vlnv = ipxact.VLNV("example.org", "ip", "b", "1.0")
@@ -297,6 +368,139 @@ def test_initiator_to_target_connection_has_no_mode_diagnostics():
     linked = link(design, library)
 
     assert linked.diagnostics == []
+
+
+def _connection_required(bus_interface):
+    bus_interface.connection_required = True
+    return bus_interface
+
+
+def test_scr_2_15_reports_a_required_interface_that_no_interconnection_includes():
+    a_vlnv = ipxact.VLNV("example.org", "ip", "a", "1.0")
+    b_vlnv = ipxact.VLNV("example.org", "ip", "b", "1.0")
+    a = _component(
+        a_vlnv,
+        _bus_interface("bif", BUS_A, ipxact.InterfaceMode.INITIATOR),
+        _connection_required(_bus_interface("spare", BUS_A, ipxact.InterfaceMode.TARGET)),
+    )
+    b = _component(b_vlnv, _bus_interface("bif", BUS_A, ipxact.InterfaceMode.TARGET))
+    library = _make_library(_bus_definition(BUS_A), a, b)
+
+    design = _design(
+        ipxact.VLNV("example.org", "soc", "top", "1.0"),
+        [_instance("a0", a_vlnv), _instance("b0", b_vlnv)],
+        [_interconnection("conn0", _active_interface("a0", "bif"), _active_interface("b0", "bif"))],
+    )
+    linked = link(design, library)
+
+    scr_2_15 = [d for d in linked.diagnostics if d.rule_id == "SCR 2.15"]
+    assert len(scr_2_15) == 1
+    assert "'spare'" in scr_2_15[0].message and "'a0'" in scr_2_15[0].message
+    assert scr_2_15[0].location == "example.org:soc:top:1.0/a0"
+
+
+def test_scr_2_15_accepts_a_required_interface_in_an_interconnection():
+    a_vlnv = ipxact.VLNV("example.org", "ip", "a", "1.0")
+    b_vlnv = ipxact.VLNV("example.org", "ip", "b", "1.0")
+    a = _component(a_vlnv, _connection_required(_bus_interface("bif", BUS_A, ipxact.InterfaceMode.INITIATOR)))
+    b = _component(
+        b_vlnv,
+        _bus_interface("bif", BUS_A, ipxact.InterfaceMode.TARGET),
+        _bus_interface("spare", BUS_A, ipxact.InterfaceMode.TARGET),  # not required, left open
+    )
+    library = _make_library(_bus_definition(BUS_A), a, b)
+
+    design = _design(
+        ipxact.VLNV("example.org", "soc", "top", "1.0"),
+        [_instance("a0", a_vlnv), _instance("b0", b_vlnv)],
+        [_interconnection("conn0", _active_interface("a0", "bif"), _active_interface("b0", "bif"))],
+    )
+    linked = link(design, library)
+
+    assert linked.diagnostics == []
+
+
+def test_scr_2_19_reports_a_port_map_to_a_port_the_component_does_not_have():
+    bus_interface = _mapped_bus_interface(
+        "bif", ipxact.InterfaceMode.TARGET, ("CLK", "clk_i"), ("DATA", "data_i")
+    )
+    component = _ported_component("a", _wire_port("clk_i"), bus_interfaces=[bus_interface])
+
+    assert _single_doc(component, "SCR 2.19") == [
+        (
+            "bus interface 'bif' maps logical port 'DATA' to physical port 'data_i', which the "
+            "component does not have",
+            "example.org:ip:a:1.0/bif",
+        )
+    ]
+
+
+def test_scr_2_19_checks_an_informative_port_map_too():
+    bus_interface = _mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("DATA", "data_i"))
+    bus_interface.abstraction_types[0].port_maps[0].is_informative = True
+    component = _ported_component("a", _wire_port("clk_i"), bus_interfaces=[bus_interface])
+
+    assert len(_single_doc(component, "SCR 2.19")) == 1
+
+
+def test_scr_2_19_accepts_ports_the_component_has_and_a_logical_tie_off():
+    bus_interface = _mapped_bus_interface("bif", ipxact.InterfaceMode.TARGET, ("CLK", "clk_i"))
+    bus_interface.abstraction_types[0].port_maps.append(
+        ipxact.PortMap(logical_port="EN", logical_tie_off=ipxact.Expression(value="1"))
+    )
+    component = _ported_component("a", _wire_port("clk_i"), bus_interfaces=[bus_interface])
+
+    assert _single_doc(component, "SCR 2.19") == []
+
+
+def _bridge_component(*initiator_refs):
+    """A component with a target interface 's0' bridged to initiator_refs, an initiator 'm0' and a
+    second target 's1'."""
+    target = _bus_interface("s0", BUS_A, ipxact.InterfaceMode.TARGET)
+    target.target = ipxact.TargetInterface(
+        transparent_bridges=[ipxact.TransparentBridge(initiator_ref=ref) for ref in initiator_refs]
+    )
+    return _component(
+        ipxact.VLNV("example.org", "ip", "bridge", "1.0"),
+        target,
+        _bus_interface("m0", BUS_A, ipxact.InterfaceMode.INITIATOR),
+        _bus_interface("s1", BUS_A, ipxact.InterfaceMode.TARGET),
+    )
+
+
+def test_scr_3_6_reports_a_bridge_to_an_interface_that_is_not_an_initiator():
+    assert _single_doc(_bridge_component("m0", "s1", "m9"), "SCR 3.6") == [
+        (
+            "a transparentBridge of bus interface 's0' has initiatorRef 's1', which is a target "
+            "interface, not an initiator",
+            "example.org:ip:bridge:1.0/s0",
+        ),
+        (
+            "a transparentBridge of bus interface 's0' has initiatorRef 'm9', which is no bus "
+            "interface of the component, not an initiator",
+            "example.org:ip:bridge:1.0/s0",
+        ),
+    ]
+
+
+def test_scr_3_6_checks_the_bridges_of_an_indirect_interface():
+    component = _bridge_component("m0")
+    component.indirect_interfaces = [
+        ipxact.IndirectInterface(
+            name="ind",
+            indirect_address_ref="addr",
+            indirect_data_ref="data",
+            transparent_bridges=[ipxact.TransparentBridge(initiator_ref="s1")],
+        )
+    ]
+
+    assert [location for _, location in _single_doc(component, "SCR 3.6")] == [
+        "example.org:ip:bridge:1.0/ind"
+    ]
+
+
+def test_scr_3_6_accepts_a_bridge_to_an_initiator():
+    assert _single_doc(_bridge_component("m0"), "SCR 3.6") == []
 
 
 # SCR 6.50: ports connected by an ad hoc connection or through an interconnection.
@@ -1033,6 +1237,160 @@ def test_ports_tied_by_an_ad_hoc_connection_are_not_compared():
     assert _scr_6_50(linked) == []
 
 
+def _driven_port(name, direction=ipxact.Direction.IN, *drivers):
+    return ipxact.Port(name=name, wire=ipxact.WirePort(direction=direction, drivers=list(drivers)))
+
+
+DEFAULT_0 = ipxact.Driver(default_value=ipxact.Expression("0"))
+CLOCK = ipxact.Driver(clock_driver=ipxact.ClockDriver(
+    clock_period=ipxact.Expression("10"),
+    clock_pulse_offset=ipxact.Expression("0"),
+    clock_pulse_value=ipxact.Expression("1"),
+    clock_pulse_duration=ipxact.Expression("5"),
+))
+
+
+def test_scr_6_23_reports_an_output_with_a_driver():
+    a = _ported_component(
+        "a",
+        _driven_port("out_driven", ipxact.Direction.OUT, DEFAULT_0),
+        _driven_port("out_free", ipxact.Direction.OUT),
+        _driven_port("in_driven", ipxact.Direction.IN, DEFAULT_0),
+        _driven_port("inout_driven", ipxact.Direction.INOUT, DEFAULT_0),
+    )
+
+    assert _single_doc(a, "SCR 6.23") == [
+        ("port 'out_driven' has direction out, but has a driver element", "example.org:ip:a:1.0/out_driven")
+    ]
+
+
+def test_scr_6_25_reports_a_port_tied_to_default_without_a_default_value():
+    top = _ported_component("top", _driven_port("top_out", ipxact.Direction.OUT), design=TOP_DESIGN)
+    a = _ported_component(
+        "a",
+        _driven_port("has_default", ipxact.Direction.IN, DEFAULT_0),
+        _driven_port("no_driver"),
+        _driven_port("clocked", ipxact.Direction.IN, CLOCK),
+        _driven_port("clock_and_default", ipxact.Direction.IN, CLOCK, DEFAULT_0),
+    )
+    tied = _ad_hoc(
+        "defaults",
+        _port_ref("u0", "has_default"),
+        _port_ref("u0", "no_driver"),
+        _port_ref("u0", "clocked"),
+        _port_ref("u0", "clock_and_default"),
+        ipxact.ExternalPortReference(port_ref="top_out"),
+    )
+    tied.tied_value = ipxact.Expression("default")
+    valued = _ad_hoc("value", _port_ref("u0", "no_driver"))  # a value, not default: no rule here
+    valued.tied_value = ipxact.Expression("1")
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN, component_instances=[_instance("u0", a.vlnv)], ad_hoc_connections=[tied, valued]
+    )
+
+    linked = link(design, _make_library(top, a))
+
+    assert [(d.message, d.location) for d in linked.diagnostics if d.rule_id == "SCR 6.25"] == [
+        (
+            "adHocConnection 'defaults' ties u0/no_driver to its default value (tiedValue default), but it has "
+            "no driver",
+            f"{TOP_DESIGN}/defaults",
+        ),
+        (
+            "adHocConnection 'defaults' ties u0/clocked to its default value (tiedValue default), but its driver "
+            "is a clockDriver or singleShotDriver, not a defaultValue",
+            f"{TOP_DESIGN}/defaults",
+        ),
+        (
+            "adHocConnection 'defaults' ties external port top_out to its default value (tiedValue default), "
+            "but it has no driver",
+            f"{TOP_DESIGN}/defaults",
+        ),
+    ]
+
+
+def _match_abstraction():
+    matched = _logical("MATCHED", on_initiator=_on(), on_target=_on())
+    matched.match = True
+    return _abstraction(matched, _logical("FREE", on_initiator=_on(), on_target=_on()))
+
+
+def _scr_6_33(a_maps, b_maps, exclude=()):
+    """Links u0 (component a, an initiator 'bif' with a_maps) to u1 (component b, a target 'bif'
+    with b_maps) through interconnection ic0, u0 excluding the ports in exclude; the SCR 6.33
+    messages."""
+    a = _ported_component(
+        "a", _wire_port("x"), _wire_port("y"), bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR)]
+    )
+    b = _ported_component(
+        "b", _wire_port("x"), _wire_port("y"), bus_interfaces=[_mapped_bus_interface("bif", M.TARGET)]
+    )
+    a.bus_interfaces[0].abstraction_types[0].port_maps = list(a_maps)
+    b.bus_interfaces[0].abstraction_types[0].port_maps = list(b_maps)
+    u0 = _active_interface("u0", "bif")
+    u0.exclude_ports = [ipxact.TextValue(value=port) for port in exclude]
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv), _instance("u1", b.vlnv)],
+        interconnections=[_interconnection("ic0", u0, _active_interface("u1", "bif"))],
+    )
+    linked = link(design, _make_library(a, b, _match_abstraction()))
+    return [d.message for d in linked.diagnostics if d.rule_id == "SCR 6.33"]
+
+
+def _map(logical_port, physical_port, informative=False):
+    return ipxact.PortMap(logical_port=logical_port, physical_port=physical_port, is_informative=informative)
+
+
+def test_scr_6_33_reports_a_match_port_that_only_one_interface_maps():
+    assert _scr_6_33([_map("MATCHED", "x"), _map("FREE", "y")], [_map("FREE", "y")]) == [
+        "interconnection 'ic0' connects bus interface 'bif' of component instance 'u0', which maps logical port "
+        "'MATCHED', to bus interface 'bif' of component instance 'u1', which does not, but abstraction "
+        f"definition {ABS_A} sets match on 'MATCHED'"
+    ]
+
+
+def test_scr_6_33_accepts_a_match_port_both_interfaces_map_and_a_port_without_match():
+    assert _scr_6_33([_map("MATCHED", "x"), _map("FREE", "y")], [_map("MATCHED", "x")]) == []
+
+
+def test_scr_6_33_counts_only_port_maps_that_connect():
+    # An informative port map maps nothing; nor does one of a port the interface excludes.
+    assert len(_scr_6_33([_map("MATCHED", "x")], [_map("MATCHED", "x", informative=True)])) == 1
+    assert _scr_6_33([_map("MATCHED", "x")], [], exclude=["x"]) == []
+
+
+def test_scr_6_33_checks_a_hier_interface():
+    top = _ported_component(
+        "top",
+        _wire_port("x"),
+        bus_interfaces=[_mapped_bus_interface("hbif", M.INITIATOR, ("MATCHED", "x"))],
+        design=TOP_DESIGN,
+    )
+    a = _ported_component(
+        "a", _wire_port("x"), bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR, ("FREE", "x"))]
+    )
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv)],
+        interconnections=[
+            ipxact.Interconnection(
+                name="ic0",
+                active_interface=_active_interface("u0", "bif"),
+                hier_interfaces=[ipxact.HierInterface(bus_ref="hbif")],
+            )
+        ],
+    )
+
+    linked = link(design, _make_library(top, a, _match_abstraction()))
+
+    assert [d.message for d in linked.diagnostics if d.rule_id == "SCR 6.33"] == [
+        "interconnection 'ic0' connects hierInterface 'hbif', which maps logical port 'MATCHED', to bus interface "
+        f"'bif' of component instance 'u0', which does not, but abstraction definition {ABS_A} sets match on "
+        "'MATCHED'"
+    ]
+
+
 # SCR 6.5 to 6.8: port maps against the abstraction definition.
 
 M = ipxact.InterfaceMode
@@ -1469,10 +1827,82 @@ def test_scr_6_12_reports_a_wire_logical_port_mapped_to_a_transactional_or_unpac
     ]
 
 
+def test_scr_6_13_reports_a_transactional_logical_port_mapped_to_a_wire_or_structured_port():
+    abstraction = _abstraction(
+        _transactional_logical("TLM", on_initiator="requires"), _logical("W", on_initiator=_on())
+    )
+    a = _ported_component(
+        "a",
+        _trans_port("t"),
+        _wire_port("w"),
+        _structured_port("s"),
+        bus_interfaces=[
+            _mapped_bus_interface(
+                "bif",
+                M.INITIATOR,
+                ("TLM", "t"),  # transactional: allowed
+                ("TLM", "w"),
+                ("TLM", "s"),
+                ("W", "w"),  # a wire logical port: SCR 6.12's
+            )
+        ],
+    )
+
+    assert [m for _, m in _rules(_link_components(a, documents=[abstraction]), "SCR 6.13")] == [
+        "busInterface 'bif' (initiator) maps transactional logical port 'TLM' to port 'w', which is a wire "
+        "port, not a transactional port",
+        "busInterface 'bif' (initiator) maps transactional logical port 'TLM' to port 's', which is a "
+        "structured port, not a transactional port",
+    ]
+
+
 def _ranged_map(logical_port, physical_port, left, right):
     port_map = ipxact.PortMap(logical_port=logical_port, physical_port=physical_port)
     port_map.logical_range = _bound(ipxact.Range, left, right)
     return port_map
+
+
+def test_scr_6_18_reports_a_logical_range_of_another_size_than_the_physical_side():
+    selected = _ranged_map("DATA", "d", 7, 0)
+    selected.part_select = ipxact.PartSelect(range=_bound(ipxact.Range, 3, 0))
+    selected_ok = _ranged_map("DATA", "d", 3, 0)
+    selected_ok.part_select = ipxact.PartSelect(range=_bound(ipxact.Range, 7, 4))
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0].port_maps = [
+        _ranged_map("DATA", "d", 7, 0),  # 8 bits to 8 bits
+        _ranged_map("DATA", "d", 0, 7),  # ascending: still 8 bits
+        _ranged_map("DATA", "d", 3, 0),
+        selected,
+        selected_ok,
+        _ranged_map("EN", "en", 0, 0),  # 1 bit to a scalar
+        ipxact.PortMap(logical_port="DATA", physical_port="d"),  # no logical range: takes the port's size
+    ]
+    a = _ported_component("a", _vector_port("d", 7, 0), _wire_port("en"), bus_interfaces=[bif])
+
+    assert _single_doc(a, "SCR 6.18") == [
+        (
+            "busInterface 'bif' (initiator) maps logical range [3:0] of logical port 'DATA' (4 bits) to port "
+            "'d' (8 bits): the sizes shall be equal",
+            "example.org:ip:a:1.0/bif",
+        ),
+        (
+            "busInterface 'bif' (initiator) maps logical range [7:0] of logical port 'DATA' (8 bits) to part "
+            "of port 'd' (4 bits): the sizes shall be equal",
+            "example.org:ip:a:1.0/bif",
+        ),
+    ]
+
+
+def test_scr_6_18_works_out_the_sizes_with_the_default_values():
+    width = ipxact.Parameter(name="W", value=ipxact.Expression("8"), parameter_id="W", type="int")
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0].port_maps = [_ranged_map("DATA", "d", 15, 0), _ranged_map("DATA", "d", "W-1", 0)]
+    a = _ported_component("a", _vector_port("d", "W-1", 0), bus_interfaces=[bif], parameters=[width])
+
+    assert [m for m, _ in _single_doc(a, "SCR 6.18")] == [
+        "busInterface 'bif' (initiator) maps logical range [15:0] of logical port 'DATA' (16 bits) to port "
+        "'d' (8 bits): the sizes shall be equal"
+    ]
 
 
 def test_scr_6_19_reports_a_logical_range_outside_the_width():
@@ -1510,3 +1940,69 @@ def test_scr_6_19_uses_the_values_the_abstraction_ref_configures():
     a = _ported_component("a", _vector_port("d", 31, 0), bus_interfaces=[bif])
 
     assert _rules(_link_components(a, documents=[abstraction]), "SCR 6.19") == []
+
+
+def test_scr_6_20_reports_logical_bits_mapped_twice_in_a_bus_interface():
+    informative = _ranged_map("CTRL", "c", 0, 0)
+    informative.is_informative = True  # counts too
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0].port_maps = [
+        _ranged_map("DATA", "d", 7, 0),
+        _ranged_map("DATA", "e", 3, 0),  # overlaps [7:0]
+        _ranged_map("ADDR", "d", 7, 0),
+        _ranged_map("ADDR", "e", 11, 8),  # next to [7:0]: allowed
+        ipxact.PortMap(logical_port="SEL", physical_port="d"),  # [7:0], from the port's 8 bits
+        _ranged_map("SEL", "e", 0, 3),  # ascending, overlaps [7:0]
+        _ranged_map("CTRL", "c", 0, 0),
+        informative,
+    ]
+    other_view = ipxact.AbstractionType(  # another abstractionType is checked on its own
+        abstraction_ref=_vlnv_ref(ABS_A), port_maps=[_ranged_map("DATA", "d", 7, 0)]
+    )
+    bif.abstraction_types.append(other_view)
+    a = _ported_component(
+        "a", _vector_port("d", 7, 0), _vector_port("e", 3, 0), _wire_port("c"), bus_interfaces=[bif]
+    )
+
+    assert [m for m, _ in _single_doc(a, "SCR 6.20")] == [
+        "busInterface 'bif' (initiator) maps bits [3:0] of logical port 'DATA', which overlap bits [7:0] it "
+        "already maps: a logical bit shall be mapped only once",
+        "busInterface 'bif' (initiator) maps bits [0:3] of logical port 'SEL', which overlap bits [7:0] it "
+        "already maps: a logical bit shall be mapped only once",
+        "busInterface 'bif' (initiator) maps bits [0:0] of logical port 'CTRL', which overlap bits [0:0] it "
+        "already maps: a logical bit shall be mapped only once",
+    ]
+
+
+def test_scr_6_20_checks_each_instance_with_its_configured_values():
+    # With the default W=4, DATA's two port maps carry [3:0] and [7:4]; an instance with W=2 makes
+    # the second [5:2], which overlaps the first.
+    width = ipxact.Parameter(name="W", value=ipxact.Expression("4"), parameter_id="W_ID", type="int")
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0].port_maps = [
+        _ranged_map("DATA", "d", 3, 0),
+        _ranged_map("DATA", "e", "W_ID+3", "W_ID"),
+    ]
+    a = _ported_component(
+        "a", _vector_port("d", 3, 0), _vector_port("e", 3, 0), bus_interfaces=[bif], parameters=[width]
+    )
+    configured = ipxact.ComponentInstance(
+        instance_name="configured",
+        component_ref=ipxact.VLNVRef(
+            a.vlnv.vendor,
+            a.vlnv.library,
+            a.vlnv.name,
+            a.vlnv.version,
+            config_element_values={"W_ID": ipxact.Expression("2")},
+        ),
+    )
+    design = ipxact.Design(vlnv=TOP_DESIGN, component_instances=[configured, _instance("default", a.vlnv)])
+
+    assert _single_doc(a, "SCR 6.20") == []
+    assert [(d.message, d.location) for d in link(design, _make_library(a)).diagnostics if d.rule_id == "SCR 6.20"] == [
+        (
+            "component instance 'configured': busInterface 'bif' (initiator) maps bits [5:2] of logical port "
+            "'DATA', which overlap bits [3:0] it already maps: a logical bit shall be mapped only once",
+            f"{TOP_DESIGN}/configured",
+        )
+    ]

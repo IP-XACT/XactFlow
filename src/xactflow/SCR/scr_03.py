@@ -1,12 +1,18 @@
 """IEEE 1685-2022 Annex B, Table B.3: Channels, bridges, and abstractors (18 rules, SCR 3.1-3.18).
 
-None of these are implemented yet; every rule is registered via stub() so it is tracked and
-discoverable through SCR.all_rules().
+SCR 3.6 is implemented, run by Library on each component. Every other rule in this table is
+registered via stub() so it is tracked and discoverable through SCR.all_rules(), with no check
+logic yet.
 """
 
 from __future__ import annotations
 
-from .registry import stub
+from typing import Iterator
+
+import ipxact
+
+from ..diagnostics import Diagnostic, Severity
+from .registry import rule, stub
 
 stub(
     id="SCR 3.1",
@@ -71,7 +77,8 @@ stub(
     description="Each bus interface on a component shall connect to only one channel of that channel component.",
 )
 
-stub(
+
+@rule(
     id="SCR 3.6",
     table="B.3",
     name="InitiatorRefIntfIsInitiator",
@@ -79,6 +86,39 @@ stub(
     post_config=False,
     description="The interface referenced by initiatorRef subelement of a bridge element shall be an initiator.",
 )
+def _check_bridge_initiator_ref_is_initiator(document: object) -> Iterator[Diagnostic]:
+    """The bridges are the transparentBridge elements of a target bus interface and of an
+    indirect interface. A reference to a bus interface the component does not have is reported
+    too: it names no initiator."""
+    if not isinstance(document, ipxact.Component):
+        return
+    modes = {bus_interface.name: bus_interface.mode for bus_interface in document.bus_interfaces}
+    bridges = [
+        (f"bus interface '{bus_interface.name}'", bus_interface.name, bridge)
+        for bus_interface in document.bus_interfaces
+        if bus_interface.target is not None
+        for bridge in bus_interface.target.transparent_bridges
+    ] + [
+        (f"indirect interface '{indirect.name}'", indirect.name, bridge)
+        for indirect in document.indirect_interfaces
+        for bridge in indirect.transparent_bridges
+    ]
+    for owner, name, bridge in bridges:
+        mode = modes.get(bridge.initiator_ref)
+        if mode is ipxact.InterfaceMode.INITIATOR:
+            continue
+        found = "no bus interface of the component" if mode is None else f"a {mode.value} interface"
+        yield Diagnostic(
+            message=(
+                f"a transparentBridge of {owner} has initiatorRef '{bridge.initiator_ref}', "
+                f"which is {found}, not an initiator"
+            ),
+            severity=Severity.ERROR,
+            location=f"{document.vlnv}/{name}",
+            rule_id="SCR 3.6",
+            rule_name="InitiatorRefIntfIsInitiator",
+        )
+
 
 stub(
     id="SCR 3.7",
