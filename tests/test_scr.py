@@ -503,6 +503,69 @@ def test_scr_3_6_accepts_a_bridge_to_an_initiator():
     assert _single_doc(_bridge_component("m0"), "SCR 3.6") == []
 
 
+# SCR 5.3: configurableElementValues of a componentInstance reference its component's parameters.
+
+def _configured(component, **values):
+    """A design with one instance 'u0' of component, given values (referenceId: value), linked."""
+    instance = ipxact.ComponentInstance(
+        instance_name="u0",
+        component_ref=ipxact.VLNVRef(
+            component.vlnv.vendor,
+            component.vlnv.library,
+            component.vlnv.name,
+            component.vlnv.version,
+            config_element_values={name: ipxact.Expression(value) for name, value in values.items()},
+        ),
+    )
+    design = ipxact.Design(vlnv=ipxact.VLNV("example.org", "soc", "top", "1.0"), component_instances=[instance])
+    return link(design, _make_library(component))
+
+
+def _scr_5_3(linked):
+    return [d.message for d in linked.diagnostics if d.rule_id == "SCR 5.3"]
+
+
+def _parameter(name):
+    return ipxact.Parameter(name=name, value=ipxact.Expression("8"), parameter_id=f"{name}_ID")
+
+
+def _parameterized_component():
+    """A component with a parameter of its own, one in a bus interface, and a module parameter."""
+    bus_interface = _bus_interface("bif", BUS_A, ipxact.InterfaceMode.TARGET)
+    bus_interface.parameters = [_parameter("BIF_W")]
+    module_parameter = ipxact.ModuleParameter(name="P", value=ipxact.Expression("WIDTH_ID"), parameter_id="P_ID")
+    model = ipxact.Model(
+        component_instantiations=[ipxact.ComponentInstantiation(name="rtl", module_parameters=[module_parameter])]
+    )
+    return ipxact.Component(
+        vlnv=ipxact.VLNV("example.org", "ip", "leaf", "1.0"),
+        bus_interfaces=[bus_interface],
+        parameters=[_parameter("WIDTH")],
+        model=model,
+    )
+
+
+def test_scr_5_3_accepts_parameters_of_the_component_wherever_they_are():
+    assert _scr_5_3(_configured(_parameterized_component(), WIDTH_ID="16", BIF_W_ID="4")) == []
+
+
+def test_scr_5_3_reports_a_reference_to_no_parameter_of_the_component():
+    assert _scr_5_3(_configured(_parameterized_component(), WIDHT_ID="16")) == [
+        "configurableElementValue 'WIDHT_ID' of component instance 'u0' does not reference a "
+        "configurable element of component example.org:ip:leaf:1.0: no configurable element of the "
+        "component has that parameterId"
+    ]
+
+
+def test_scr_5_3_reports_a_reference_to_a_module_parameter():
+    assert _scr_5_3(_configured(_parameterized_component(), P_ID="16")) == [
+        "configurableElementValue 'P_ID' of component instance 'u0' does not reference a "
+        "configurable element of component example.org:ip:leaf:1.0: it is the parameterId of a "
+        "parameter in a componentInstantiation or designConfigurationInstantiation, which a "
+        "viewConfiguration sets"
+    ]
+
+
 # SCR 6.50: ports connected by an ad hoc connection or through an interconnection.
 
 ABS_A = ipxact.VLNV("example.org", "bus", "bus_a.absDef", "1.0")
