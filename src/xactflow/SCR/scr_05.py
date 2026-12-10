@@ -1,12 +1,45 @@
 """IEEE 1685-2022 Annex B, Table B.5: Configurable elements (28 rules, SCR 5.1-5.28).
 
-None of these are implemented yet; every rule is registered via stub() so it is tracked and
-discoverable through SCR.all_rules().
+SCR 5.3 is implemented, exercised by link.resolver. Every other rule in this table is registered
+via stub() so it is tracked and discoverable through SCR.all_rules(), with no check logic yet.
 """
 
 from __future__ import annotations
 
-from .registry import stub
+import dataclasses
+from typing import TYPE_CHECKING, Iterator, Set, Tuple
+
+import ipxact
+
+from ..diagnostics import Diagnostic, Severity
+from .registry import rule, stub
+
+if TYPE_CHECKING:
+    from ..link.model import LinkedDesign
+
+
+def _parameter_ids(component: ipxact.Component) -> Tuple[Set[str], Set[str]]:
+    """The parameterIds in a component: those of its configurable elements that a
+    componentInstance may reference (SCR 5.3), and those inside a componentInstantiation or
+    designConfigurationInstantiation, which it may not. In the 2022 schema only parameters carry a
+    parameterId and a resolve (commonStructures.xsd, parameter.att), so every parameter of the
+    component counts, wherever it is: bus interfaces, memory maps, registers, ports..."""
+    reachable: Set[str] = set()
+    excluded: Set[str] = set()
+    stack = [(component, False)]
+    while stack:
+        node, inside = stack.pop()
+        if isinstance(node, (ipxact.ComponentInstantiation, ipxact.DesignConfigurationInstantiation)):
+            inside = True
+        if isinstance(node, ipxact.Parameter) and node.parameter_id:
+            (excluded if inside else reachable).add(node.parameter_id)
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            stack.extend((getattr(node, field.name), inside) for field in dataclasses.fields(node))
+        elif isinstance(node, (list, tuple)):
+            stack.extend((item, inside) for item in node)
+        elif isinstance(node, dict):
+            stack.extend((item, inside) for item in node.values())
+    return reachable, excluded - reachable
 
 stub(
     id="SCR 5.1",
@@ -29,7 +62,7 @@ stub(
     description="An parameterId attribute is required in any element with a resolve attribute value of user or generated.",
 )
 
-stub(
+@rule(
     id="SCR 5.3",
     table="B.5",
     name="componentInstanceConfigurableElementReferences",
@@ -44,6 +77,33 @@ stub(
         "of some configurable element of the component."
     ),
 )
+def _check_component_instance_references(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    for instance in linked.instances.values():
+        values = instance.source.component_ref.config_element_values
+        if not values:
+            continue
+        reachable, excluded = _parameter_ids(instance.component)
+        for reference_id in values:
+            if reference_id in reachable:
+                continue
+            reason = (
+                "it is the parameterId of a parameter in a componentInstantiation or "
+                "designConfigurationInstantiation, which a viewConfiguration sets"
+                if reference_id in excluded
+                else "no configurable element of the component has that parameterId"
+            )
+            yield Diagnostic(
+                message=(
+                    f"configurableElementValue '{reference_id}' of component instance "
+                    f"'{instance.instance_name}' does not reference a configurable element of "
+                    f"component {instance.component_vlnv}: {reason}"
+                ),
+                severity=Severity.ERROR,
+                location=f"{linked.vlnv}/{instance.instance_name}",
+                rule_id="SCR 5.3",
+                rule_name="componentInstanceConfigurableElementReferences",
+            )
+
 
 stub(
     id="SCR 5.4",
