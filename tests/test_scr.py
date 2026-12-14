@@ -499,6 +499,31 @@ def test_scr_2_13_reports_a_system_and_a_mirrored_system_interface_of_different_
     ]
 
 
+def test_scr_2_18_reports_an_excluded_port_the_component_does_not_have():
+    M = ipxact.InterfaceMode
+    cpu = _ported_component(
+        "cpu", _wire_port("req"), _wire_port("irq"), bus_interfaces=[_bus_interface("bif", BUS_A, M.INITIATOR)]
+    )
+    ram = _ported_component("ram", _wire_port("req"), bus_interfaces=[_bus_interface("bif", BUS_A, M.TARGET)])
+    cpu_end = _active_interface("cpu", "bif")
+    cpu_end.exclude_ports = [ipxact.TextValue(value="irq"), ipxact.TextValue(value="ghost")]
+    ram_end = _active_interface("ram", "bif")
+    ram_end.exclude_ports = [ipxact.TextValue(value="irq")]
+    design = _design(
+        TOP_DESIGN,
+        [_instance("cpu", cpu.vlnv), _instance("ram", ram.vlnv)],
+        [_interconnection("conn0", cpu_end, ram_end)],
+    )
+    linked = link(design, _make_library(_bus_definition(BUS_A), cpu, ram))
+
+    assert [message for message, _ in _rule(linked.diagnostics, "SCR 2.18")] == [
+        "interconnection 'conn0' activeInterface cpu/bif excludes port 'ghost', which component "
+        "example.org:ip:cpu:1.0 does not have",
+        "interconnection 'conn0' activeInterface ram/bif excludes port 'irq', which component "
+        "example.org:ip:ram:1.0 does not have",
+    ]
+
+
 def _connection_required(bus_interface):
     bus_interface.connection_required = True
     return bus_interface

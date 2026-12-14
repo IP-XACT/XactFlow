@@ -1,9 +1,9 @@
 """IEEE 1685-2022 Annex B, Table B.2: Interconnections (19 rules, SCR 2.1-2.19).
 
-SCR 2.1 through SCR 2.10, SCR 2.12, SCR 2.13, SCR 2.15, SCR 2.17 and SCR 2.19 are implemented,
-exercised by link.resolver and, for SCR 2.19 on each component, by Library. Every other rule in
-this table is registered via stub() so it is tracked and discoverable through SCR.all_rules(),
-with no check logic yet.
+SCR 2.1 through SCR 2.10, SCR 2.12, SCR 2.13, SCR 2.15, SCR 2.17, SCR 2.18 and SCR 2.19 are
+implemented, exercised by link.resolver and, for SCR 2.19 on each component, by Library. Every
+other rule in this table is registered via stub() so it is tracked and discoverable through
+SCR.all_rules(), with no check logic yet.
 """
 
 from __future__ import annotations
@@ -611,7 +611,7 @@ def _check_broadcast(subject: object) -> Iterator[Diagnostic]:
                 rule_name="broadcastConstraint",
             )
 
-stub(
+@rule(
     id="SCR 2.18",
     table="B.2",
     name="excludePortExists",
@@ -622,6 +622,29 @@ stub(
         "port defined in the ports list of the component."
     ),
 )
+def _check_excluded_ports_exist(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked for the excludePorts of each activeInterface that resolved to a component instance
+    (an unresolved one is SCR 2.1's to report), against the ports of the instance's component."""
+    for interconnection in linked.interconnections:
+        for endpoint in interconnection.endpoints:
+            if not isinstance(endpoint.source, ipxact.ActiveInterface):
+                continue
+            component = endpoint.instance.component
+            ports = {port.name for port in component.model.ports} if component.model is not None else set()
+            for excluded in endpoint.source.exclude_ports:
+                if excluded.value in ports:
+                    continue
+                yield Diagnostic(
+                    message=(
+                        f"interconnection '{interconnection.name}' activeInterface "
+                        f"{endpoint.instance.instance_name}/{endpoint.bus_interface.name} excludes "
+                        f"port '{excluded.value}', which component {component.vlnv} does not have"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{linked.vlnv}/{interconnection.name}",
+                    rule_id="SCR 2.18",
+                    rule_name="excludePortExists",
+                )
 
 
 @rule(
