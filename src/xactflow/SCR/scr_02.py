@@ -1,9 +1,9 @@
 """IEEE 1685-2022 Annex B, Table B.2: Interconnections (19 rules, SCR 2.1-2.19).
 
-SCR 2.1 through SCR 2.10, SCR 2.15, SCR 2.17 and SCR 2.19 are implemented, exercised by
-link.resolver and, for SCR 2.19 on each component, by Library. Every other rule in this table is
-registered via stub() so it is tracked and discoverable through SCR.all_rules(), with no check
-logic yet.
+SCR 2.1 through SCR 2.10, SCR 2.12, SCR 2.13, SCR 2.15, SCR 2.17 and SCR 2.19 are implemented,
+exercised by link.resolver and, for SCR 2.19 on each component, by Library. Every other rule in
+this table is registered via stub() so it is tracked and discoverable through SCR.all_rules(),
+with no check logic yet.
 """
 
 from __future__ import annotations
@@ -420,7 +420,7 @@ stub(
     ),
 )
 
-stub(
+@rule(
     id="SCR 2.12",
     table="B.2",
     name="MstToSlvIsDirectConnect",
@@ -431,8 +431,42 @@ stub(
         "busInterfaces shall have a directConnection element with the value true."
     ),
 )
+def _check_direct_connection_allowed(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """A direct initiator-to-target connection is an active initiator and an active target in one
+    interconnection, once per such pair. A bus definition the library does not have is SCR 1.2's
+    to report."""
+    for interconnection in linked.interconnections:
+        for a, b in _unordered_pairs(_ends(interconnection)):
+            for initiator, target in ((a, b), (b, a)):
+                if (initiator.hierarchical, initiator.bus_interface.mode) != (_ACTIVE, _M.INITIATOR):
+                    continue
+                if (target.hierarchical, target.bus_interface.mode) != (_ACTIVE, _M.TARGET):
+                    continue
+                bus_types = dict.fromkeys(
+                    (initiator.bus_interface.bus_type.vlnv, target.bus_interface.bus_type.vlnv)
+                )
+                not_direct = [
+                    str(vlnv)
+                    for vlnv in bus_types
+                    if (definition := linked.library.get_bus_definition(vlnv)) is not None
+                    and not definition.direct_connection
+                ]
+                if not not_direct:
+                    continue
+                yield Diagnostic(
+                    message=(
+                        f"interconnection '{interconnection.name}' connects initiator "
+                        f"{initiator.label} directly to target {target.label}, but bus definition "
+                        f"{', '.join(not_direct)} does not set directConnection to true"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{linked.vlnv}/{interconnection.name}",
+                    rule_id="SCR 2.12",
+                    rule_name="MstToSlvIsDirectConnect",
+                )
 
-stub(
+
+@rule(
     id="SCR 2.13",
     table="B.2",
     name="SysToMSysGroupsMatch",
@@ -443,6 +477,33 @@ stub(
         "values of the group elements of the two bus interfaces shall be identical."
     ),
 )
+def _check_system_groups_match(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked for every system and mirrored-system pair of an interconnection, active or
+    hierarchical, once per pair."""
+    for interconnection in linked.interconnections:
+        for a, b in _unordered_pairs(_ends(interconnection)):
+            for system, mirrored in ((a, b), (b, a)):
+                system_interface = system.bus_interface.system
+                mirrored_interface = mirrored.bus_interface.mirrored_system
+                if system.bus_interface.mode != _M.SYSTEM or system_interface is None:
+                    continue
+                if mirrored.bus_interface.mode != _M.MIRRORED_SYSTEM or mirrored_interface is None:
+                    continue
+                if system_interface.group == mirrored_interface.group:
+                    continue
+                yield Diagnostic(
+                    message=(
+                        f"interconnection '{interconnection.name}' connects system interface "
+                        f"{system.label} (group '{system_interface.group}') to mirrored-system "
+                        f"interface {mirrored.label} (group '{mirrored_interface.group}'), but "
+                        f"the groups differ"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{linked.vlnv}/{interconnection.name}",
+                    rule_id="SCR 2.13",
+                    rule_name="SysToMSysGroupsMatch",
+                )
+
 
 stub(
     id="SCR 2.14",
