@@ -178,6 +178,76 @@ def test_scr_1_42_reports_each_loop_below_once_and_accepts_a_component_used_twic
         )
     ]
 
+def _rule(diagnostics, rule_id):
+    return [(d.message, d.location) for d in diagnostics if d.rule_id == rule_id]
+
+
+def _abstraction_of(name, bus_type):
+    return ipxact.AbstractionDefinition(
+        vlnv=ipxact.VLNV("example.org", "bus", name, "1.0"), bus_type=_vlnv_ref(bus_type)
+    )
+
+
+def test_scr_1_12_reports_an_abstraction_of_another_bus():
+    abs_of_a = _abstraction_of("abs_of_a", BUS_A)
+    abs_of_b = _abstraction_of("abs_of_b", BUS_B)
+    component = _component(
+        ipxact.VLNV("example.org", "ip", "c", "1.0"),
+        _bus_interface("good", BUS_A, ipxact.InterfaceMode.INITIATOR, abs_of_a.vlnv),
+        _bus_interface("bad", BUS_A, ipxact.InterfaceMode.INITIATOR, abs_of_b.vlnv),
+        _bus_interface("missing", BUS_A, ipxact.InterfaceMode.INITIATOR, ipxact.VLNV("example.org", "bus", "x", "1.0")),
+    )
+    library = _make_library(component, abs_of_a, abs_of_b, _bus_definition(BUS_A), _bus_definition(BUS_B))
+
+    linked = link(_design(ipxact.VLNV("example.org", "soc", "top", "1.0"), [_instance("u0", component.vlnv)], []), library)
+
+    assert _rule(linked.diagnostics, "SCR 1.12") == [
+        (
+            "busInterface 'bad' has busType example.org:bus:bus_a:1.0, but its abstraction definition "
+            "example.org:bus:abs_of_b:1.0 is an abstraction of example.org:bus:bus_b:1.0",
+            "example.org:ip:c:1.0/bad",
+        )
+    ]
+
+
+def test_scr_1_2_and_the_typed_rules_split_missing_documents_from_wrong_kinds():
+    """Every reference the linked design reaches, missing (SCR 1.2) or naming a document of
+    another kind (its typed rule), each from the document that holds it."""
+    top = ipxact.VLNV("example.org", "soc", "top", "1.0")
+    missing = ipxact.VLNV("example.org", "x", "missing", "1.0")
+    abs_ok = _abstraction_of("abs_ok", BUS_A)
+    abs_bad_bus = _abstraction_of("abs_bad_bus", abs_ok.vlnv)  # SCR 1.4: busType names an abstraction
+    bus_e = _bus_definition(ipxact.VLNV("example.org", "bus", "bus_e", "1.0"), extends=missing)  # SCR 1.2
+    component = _component(
+        ipxact.VLNV("example.org", "ip", "c", "1.0"),
+        _bus_interface("to_bus", BUS_A, ipxact.InterfaceMode.INITIATOR, BUS_A),  # SCR 1.11
+        _bus_interface("bad_bus", abs_ok.vlnv, ipxact.InterfaceMode.INITIATOR, abs_bad_bus.vlnv),  # SCR 1.4
+        _bus_interface("to_e", bus_e.vlnv, ipxact.InterfaceMode.INITIATOR),
+    )
+    library = _make_library(component, abs_ok, abs_bad_bus, bus_e, _bus_definition(BUS_A))
+    design = _design(top, [_instance("u0", component.vlnv), _instance("u1", BUS_A)], [])  # SCR 1.9
+    configuration = ipxact.DesignConfiguration(
+        vlnv=ipxact.VLNV("example.org", "soc", "top_cfg", "1.0"), design_ref=_vlnv_ref(component.vlnv)
+    )  # SCR 1.5
+
+    linked = link(design, library, design_configuration=configuration)
+
+    found = [(d.rule_id, d.message) for d in linked.diagnostics if d.rule_id and d.rule_id.startswith("SCR 1.")]
+    assert sorted(found) == sorted([
+        ("SCR 1.9", "componentInstance 'u1' componentRef references example.org:bus:bus_a:1.0, which is a "
+         "busDefinition, not a component"),
+        ("SCR 1.5", "designConfiguration example.org:soc:top_cfg:1.0 designRef references example.org:ip:c:1.0, "
+         "which is a component, not a design"),
+        ("SCR 1.11", "busInterface 'to_bus' abstractionRef references example.org:bus:bus_a:1.0, which is a "
+         "busDefinition, not an abstractionDefinition"),
+        ("SCR 1.4", "busInterface 'bad_bus' busType references example.org:bus:abs_ok:1.0, which is an "
+         "abstractionDefinition, not a busDefinition"),
+        ("SCR 1.4", "abstractionDefinition example.org:bus:abs_bad_bus:1.0 busType references "
+         "example.org:bus:abs_ok:1.0, which is an abstractionDefinition, not a busDefinition"),
+        ("SCR 1.2", "busDefinition example.org:bus:bus_e:1.0 extends references example.org:x:missing:1.0, but no "
+         "document with that VLNV was found in the library"),
+    ])
+
 
 def test_scr_2_1_reports_bus_ref_typo_on_an_otherwise_resolved_instance():
     a_vlnv = ipxact.VLNV("example.org", "ip", "a", "1.0")

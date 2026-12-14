@@ -1,8 +1,9 @@
 """IEEE 1685-2022 Annex B, Table B.1: Cross-references and VLNVs (43 rules, SCR 1.1-1.43).
 
-SCR 1.2, SCR 1.5, SCR 1.9 and SCR 1.42 are implemented, exercised by link.resolver. Every other
-rule in this table is registered via stub() so it is tracked and discoverable through
-SCR.all_rules(), with no check logic yet.
+SCR 1.2, 1.4, 1.5, 1.9, 1.11, 1.12 and 1.42 are implemented, exercised by link.resolver; SCR 1.1
+and 1.10 are checked by Library as it reads each document. Every other rule in this table is
+registered via stub() so it is tracked and discoverable through SCR.all_rules(), with no check
+logic yet.
 """
 
 from __future__ import annotations
@@ -19,7 +20,155 @@ if TYPE_CHECKING:
     from ..link.model import LinkedDesign
 
 
-stub(
+def _reached_components(linked: "LinkedDesign") -> List[ipxact.Component]:
+    """The component containing the design (LinkedDesign.component), then the components of the
+    instances, each once: the components whose files the linked design refers to."""
+    components: Dict[ipxact.VLNV, ipxact.Component] = {}
+    if linked.component is not None:
+        components[linked.component.vlnv] = linked.component
+    for instance in linked.instances.values():
+        components.setdefault(instance.component_vlnv, instance.component)
+    return list(components.values())
+
+
+# The VLNV references XactFlow can follow, each with the rule that says what kind of document it
+# names. SCR 1.2 reports those that name no document; the rule of each, where it has a check here,
+# reports those that name a document of another kind. SCR 1.3, 1.6 and 1.14 have none: the flows
+# using XactFlow write no extends and no design configurations. References to the documents
+# ipxact does not parse (abstractor, typeDefinitions, generatorChain, catalog) are not followed:
+# they would all look missing.
+_TYPED_REFERENCE_RULES = {
+    "SCR 1.4": ("busTypeVLNVIsBusDef", ipxact.BusDefinition),
+    "SCR 1.5": ("designRefVLNVIsDesign", ipxact.Design),
+    "SCR 1.9": ("compRefVLNVisComp", ipxact.Component),
+    "SCR 1.11": ("absTypeVLNVIsAbsDef", ipxact.AbstractionDefinition),
+}
+
+_KIND_NAMES = {
+    ipxact.BusDefinition: "busDefinition",
+    ipxact.AbstractionDefinition: "abstractionDefinition",
+    ipxact.Component: "component",
+    ipxact.Design: "design",
+    ipxact.DesignConfiguration: "designConfiguration",
+}
+
+
+def _a_kind(name: str) -> str:
+    return f"an {name}" if name[0] in "aeiou" else f"a {name}"
+
+
+def _vlnv_references(linked: "LinkedDesign") -> Iterator[Tuple[str, str, ipxact.VLNV, str]]:
+    """Every VLNV reference in the documents the linked design reaches, as (element text,
+    location, VLNV, typed rule id), each from the document that holds it, once: the design's
+    componentRefs, the design configuration's designRef, then in the reached components
+    (_reached_components) the busType and abstractionRef of each bus interface and the designRef
+    or designConfigurationRef of each designInstantiation or designConfigurationInstantiation,
+    then in the abstraction and bus definitions those reach, also through extends, the busType
+    and the extends of each.
+    """
+    library = linked.library
+    for instance in linked.design.component_instances:
+        yield (
+            f"componentInstance '{instance.instance_name}' componentRef",
+            f"{linked.vlnv}/{instance.instance_name}",
+            instance.component_ref.vlnv,
+            "SCR 1.9",
+        )
+    configuration = linked.design_configuration
+    if configuration is not None and configuration.design_ref is not None:
+        yield (
+            f"designConfiguration {configuration.vlnv} designRef",
+            str(configuration.vlnv),
+            configuration.design_ref.vlnv,
+            "SCR 1.5",
+        )
+    bus_vlnvs: List[ipxact.VLNV] = []
+    abstraction_vlnvs: List[ipxact.VLNV] = []
+    for component in _reached_components(linked):
+        for bus_interface in component.bus_interfaces:
+            location = f"{component.vlnv}/{bus_interface.name}"
+            bus_vlnvs.append(bus_interface.bus_type.vlnv)
+            yield f"busInterface '{bus_interface.name}' busType", location, bus_interface.bus_type.vlnv, "SCR 1.4"
+            for abstraction_type in bus_interface.abstraction_types:
+                abstraction_vlnvs.append(abstraction_type.abstraction_ref.vlnv)
+                yield (
+                    f"busInterface '{bus_interface.name}' abstractionRef",
+                    location,
+                    abstraction_type.abstraction_ref.vlnv,
+                    "SCR 1.11",
+                )
+        if component.model is None:
+            continue
+        for design_instantiation in component.model.design_instantiations:
+            yield (
+                f"component {component.vlnv} designInstantiation '{design_instantiation.name}' designRef",
+                f"{component.vlnv}/{design_instantiation.name}",
+                design_instantiation.design_ref.vlnv,
+                "SCR 1.5",
+            )
+        for configuration_instantiation in component.model.design_configuration_instantiations:
+            yield (
+                f"component {component.vlnv} designConfigurationInstantiation "
+                f"'{configuration_instantiation.name}' designConfigurationRef",
+                f"{component.vlnv}/{configuration_instantiation.name}",
+                configuration_instantiation.design_configuration_ref.vlnv,
+                "SCR 1.6",
+            )
+    seen: Set[ipxact.VLNV] = set()
+    while abstraction_vlnvs:
+        vlnv = abstraction_vlnvs.pop(0)
+        abstraction = library.get_abstraction_definition(vlnv)
+        if vlnv in seen or abstraction is None:
+            continue
+        seen.add(vlnv)
+        bus_vlnvs.append(abstraction.bus_type.vlnv)
+        yield f"abstractionDefinition {vlnv} busType", str(vlnv), abstraction.bus_type.vlnv, "SCR 1.4"
+        if abstraction.extends is not None:
+            abstraction_vlnvs.append(abstraction.extends.vlnv)
+            yield f"abstractionDefinition {vlnv} extends", str(vlnv), abstraction.extends.vlnv, "SCR 1.14"
+    while bus_vlnvs:
+        vlnv = bus_vlnvs.pop(0)
+        bus = library.get_bus_definition(vlnv)
+        if vlnv in seen or bus is None:
+            continue
+        seen.add(vlnv)
+        if bus.extends is not None:
+            bus_vlnvs.append(bus.extends.vlnv)
+            yield f"busDefinition {vlnv} extends", str(vlnv), bus.extends.vlnv, "SCR 1.3"
+
+
+def _referenced_document(linked: "LinkedDesign", vlnv: ipxact.VLNV) -> object:
+    """The document with this VLNV: in the library, or one link() was given that need not be in
+    it (the design, its design configuration, the component containing it)."""
+    for document in (linked.design, linked.design_configuration, linked.component):
+        if document is not None and document.vlnv == vlnv:
+            return document
+    return linked.library.get(vlnv)
+
+
+def _check_reference_kind(linked: "LinkedDesign", rule_id: str) -> Iterator[Diagnostic]:
+    """The references of one typed rule that name a document of another kind."""
+    rule_name, kind = _TYPED_REFERENCE_RULES[rule_id]
+    for element, location, vlnv, reference_rule_id in _vlnv_references(linked):
+        if reference_rule_id != rule_id:
+            continue
+        document = _referenced_document(linked, vlnv)
+        if document is None or isinstance(document, kind):
+            continue
+        yield Diagnostic(
+            message=(
+                f"{element} references {vlnv}, which is "
+                f"{_a_kind(_KIND_NAMES.get(type(document), type(document).__name__))}, not "
+                f"{_a_kind(_KIND_NAMES[kind])}"
+            ),
+            severity=Severity.ERROR,
+            location=location,
+            rule_id=rule_id,
+            rule_name=rule_name,
+        )
+
+
+@rule(
     id="SCR 1.1",
     table="B.1",
     name="uniqueVLNV",
@@ -32,6 +181,10 @@ stub(
         "source control systems."
     ),
 )
+def _check_unique_vlnv(_linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked by Library.add as it indexes each document: a second document with a VLNV already
+    in the library is reported and not indexed. A linked design adds nothing to check."""
+    return iter(())
 
 
 @rule(
@@ -46,25 +199,8 @@ stub(
     ),
 )
 def _check_component_ref_is_component(linked: "LinkedDesign") -> Iterator[Diagnostic]:
-    for instance_ref in linked.design.component_instances:
-        vlnv = instance_ref.component_ref.vlnv
-        if linked.library.get_component(vlnv) is not None:
-            continue
-        existing = linked.library.get(vlnv)
-        if existing is None:
-            detail = f"no document with VLNV {vlnv} was found in the library"
-        else:
-            detail = f"VLNV {vlnv} resolves to a {type(existing).__name__}, not a component"
-        yield Diagnostic(
-            message=(
-                f"componentInstance '{instance_ref.instance_name}' componentRef does not "
-                f"resolve to a component: {detail}"
-            ),
-            severity=Severity.ERROR,
-            location=f"{linked.vlnv}/{instance_ref.instance_name}",
-            rule_id="SCR 1.9",
-            rule_name="compRefVLNVisComp",
-        )
+    """A componentRef to a VLNV no document has is SCR 1.2's to report."""
+    yield from _check_reference_kind(linked, "SCR 1.9")
 
 
 @rule(
@@ -79,41 +215,20 @@ def _check_component_ref_is_component(linked: "LinkedDesign") -> Iterator[Diagno
         "such references always use the attribute group versionedIdentifier."
     ),
 )
-def _check_bus_interface_vlnv_refs_exist(linked: "LinkedDesign") -> Iterator[Diagnostic]:
-    """Checked for the bus interfaces of the instances' components and of the component containing
-    the design (LinkedDesign.component), whose bus interfaces the hierInterfaces connect."""
-    # once per component, not per instance: the reference is in the component's file.
-    components = {instance.component_vlnv: instance.component for instance in linked.instances.values()}
-    if linked.component is not None:
-        components.setdefault(linked.component.vlnv, linked.component)
-    for component_vlnv, component in components.items():
-        for bus_interface in component.bus_interfaces:
-            bus_vlnv = bus_interface.bus_type.vlnv
-            if linked.library.get_bus_definition(bus_vlnv) is None:
-                yield Diagnostic(
-                    message=(
-                        f"busInterface '{bus_interface.name}' busType references VLNV "
-                        f"{bus_vlnv}, which does not resolve to a busDefinition in the library"
-                    ),
-                    severity=Severity.ERROR,
-                    location=f"{component_vlnv}/{bus_interface.name}",
-                    rule_id="SCR 1.2",
-                    rule_name="anyVLNVRefMustExist",
-                )
-            for abstraction_type in bus_interface.abstraction_types:
-                abstraction_vlnv = abstraction_type.abstraction_ref.vlnv
-                if linked.library.get_abstraction_definition(abstraction_vlnv) is None:
-                    yield Diagnostic(
-                        message=(
-                            f"busInterface '{bus_interface.name}' abstractionRef references "
-                            f"VLNV {abstraction_vlnv}, which does not resolve to an "
-                            f"abstractionDefinition in the library"
-                        ),
-                        severity=Severity.ERROR,
-                        location=f"{component_vlnv}/{bus_interface.name}",
-                        rule_id="SCR 1.2",
-                        rule_name="anyVLNVRefMustExist",
-                    )
+def _check_vlnv_refs_exist(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked for every reference _vlnv_references follows, from the document that holds it:
+    a document reached from several places reports its references once. A reference that names
+    a document of another kind is the typed rule's to report (_TYPED_REFERENCE_RULES)."""
+    for element, location, vlnv, _ in _vlnv_references(linked):
+        if _referenced_document(linked, vlnv) is not None:
+            continue
+        yield Diagnostic(
+            message=f"{element} references {vlnv}, but no document with that VLNV was found in the library",
+            severity=Severity.ERROR,
+            location=location,
+            rule_id="SCR 1.2",
+            rule_name="anyVLNVRefMustExist",
+        )
 
 
 stub(
@@ -125,7 +240,7 @@ stub(
     description="The VLNV in an extends element in a bus definition shall be a reference to a bus definition.",
 )
 
-stub(
+@rule(
     id="SCR 1.4",
     table="B.1",
     name="busTypeVLNVIsBusDef",
@@ -136,6 +251,10 @@ stub(
         "reference to a bus definition."
     ),
 )
+def _check_scr_1_4_reference_kind(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """A reference to a VLNV no document has is SCR 1.2's to report."""
+    yield from _check_reference_kind(linked, "SCR 1.4")
+
 
 @rule(
     id="SCR 1.5",
@@ -149,46 +268,11 @@ stub(
     ),
 )
 def _check_design_ref_is_design(linked: "LinkedDesign") -> Iterator[Diagnostic]:
-    """Checked for the linked design configuration and the designInstantiations of the component
-    containing the design (LinkedDesign.component) and of the instances' components, once per
-    component: the designs of the hierarchy one level down."""
-    references = []
-    configuration = linked.design_configuration
-    if configuration is not None and configuration.design_ref is not None:
-        references.append(
-            (f"designConfiguration {configuration.vlnv}", str(configuration.vlnv), configuration.design_ref.vlnv)
-        )
-    components = [linked.component] if linked.component is not None else []
-    components += {instance.component_vlnv: instance.component for instance in linked.instances.values()}.values()
-    seen = set()
-    for component in components:
-        if component.vlnv in seen or component.model is None:
-            continue
-        seen.add(component.vlnv)
-        for instantiation in component.model.design_instantiations:
-            references.append(
-                (
-                    f"component {component.vlnv} designInstantiation '{instantiation.name}'",
-                    f"{component.vlnv}/{instantiation.name}",
-                    instantiation.design_ref.vlnv,
-                )
-            )
-    for where, location, vlnv in references:
-        # the linked design need not be in the library, e.g. the design file given to the CLI.
-        if vlnv == linked.vlnv or linked.library.get_design(vlnv) is not None:
-            continue
-        existing = linked.library.get(vlnv)
-        if existing is None:
-            detail = f"no document with VLNV {vlnv} was found in the library"
-        else:
-            detail = f"VLNV {vlnv} resolves to a {type(existing).__name__}, not a design"
-        yield Diagnostic(
-            message=f"{where} designRef does not resolve to a design: {detail}",
-            severity=Severity.ERROR,
-            location=location,
-            rule_id="SCR 1.5",
-            rule_name="designRefVLNVIsDesign",
-        )
+    """Checked for the linked design configuration and the designInstantiations of the reached
+    components (_reached_components). A designRef to a VLNV no document has is SCR 1.2's to
+    report."""
+    yield from _check_reference_kind(linked, "SCR 1.5")
+
 
 stub(
     id="SCR 1.6",
@@ -226,7 +310,7 @@ stub(
     ),
 )
 
-stub(
+@rule(
     id="SCR 1.10",
     table="B.1",
     name="legalTopDocTypes",
@@ -238,8 +322,13 @@ stub(
         "generatorChain, typeDefinitions, or catalog element."
     ),
 )
+def _check_document_element(_document: object) -> Iterator[Diagnostic]:
+    """Checked by Library as it reads each file, on the XML document element: a parsed document
+    always has a legal one."""
+    return iter(())
 
-stub(
+
+@rule(
     id="SCR 1.11",
     table="B.1",
     name="absTypeVLNVIsAbsDef",
@@ -250,8 +339,12 @@ stub(
         "an abstractionDefiniton."
     ),
 )
+def _check_scr_1_11_reference_kind(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """A reference to a VLNV no document has is SCR 1.2's to report."""
+    yield from _check_reference_kind(linked, "SCR 1.11")
 
-stub(
+
+@rule(
     id="SCR 1.12",
     table="B.1",
     name="busTypeMustMatch",
@@ -264,6 +357,30 @@ stub(
         "abstraction of the referenced bus."
     ),
 )
+def _check_abstraction_bus_type_matches(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked for the bus interfaces of the reached components (_reached_components), once per
+    component. An abstractionRef that does not resolve to an abstraction definition is left to
+    the rules that report it."""
+    for component in _reached_components(linked):
+        for bus_interface in component.bus_interfaces:
+            bus_vlnv = bus_interface.bus_type.vlnv
+            for abstraction_type in bus_interface.abstraction_types:
+                abstraction_vlnv = abstraction_type.abstraction_ref.vlnv
+                abstraction = linked.library.get_abstraction_definition(abstraction_vlnv)
+                if abstraction is None or abstraction.bus_type.vlnv == bus_vlnv:
+                    continue
+                yield Diagnostic(
+                    message=(
+                        f"busInterface '{bus_interface.name}' has busType {bus_vlnv}, but its "
+                        f"abstraction definition {abstraction_vlnv} is an abstraction of "
+                        f"{abstraction.bus_type.vlnv}"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{component.vlnv}/{bus_interface.name}",
+                    rule_id="SCR 1.12",
+                    rule_name="busTypeMustMatch",
+                )
+
 
 stub(
     id="SCR 1.13",
