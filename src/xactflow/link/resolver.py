@@ -246,9 +246,10 @@ def _resolve_hier_interfaces(
 
 
 def _resolve_monitor_interconnections(linked: LinkedDesign) -> None:
-    # No SCR rule covers monitor interconnections in this first slice (Table B.4 is not yet
-    # implemented); resolution here is best-effort so the graph is complete when those rules
-    # are added later, but nothing reports why a monitor endpoint failed to resolve yet.
+    # SCR 2.1 (scr_02._check_active_interfaces_exist) reports each interface that does not
+    # resolve. As for interconnections, the monitorInterfaces that did resolve are kept, so that
+    # SCR 4.1 to 4.4 still check them; only a monitoredActiveInterface that does not resolve
+    # leaves the whole monitorInterconnection out, as the others are checked against it.
     for monitor_interconnection in linked.design.monitor_interconnections:
         active_ref = monitor_interconnection.monitored_active_interface
         active_endpoint = _resolve_bus_interface_endpoint(
@@ -262,13 +263,11 @@ def _resolve_monitor_interconnections(linked: LinkedDesign) -> None:
             )
             for ref in monitor_interconnection.monitor_interfaces
         ]
-        if any(endpoint is None for endpoint in monitor_endpoints):
-            continue
         linked.monitor_interconnections.append(
             LinkedMonitorInterconnection(
                 name=monitor_interconnection.name,
                 monitored_active_interface=active_endpoint,
-                monitor_interfaces=monitor_endpoints,
+                monitor_interfaces=[endpoint for endpoint in monitor_endpoints if endpoint is not None],
                 source=monitor_interconnection,
             )
         )

@@ -147,16 +147,16 @@ evaluate(register.size, resolve_parameter=resolve)          # an ipxact.Expressi
 
 Annex B of the standard defines 281 SCRs in 15 tables. All are registered in `xactflow.SCR`,
 one module per table, with their id, name and text as written in the standard (without its
-"See also" references). 51 have a check today: SCR 1.1, 1.2, 1.4, 1.5, 1.9 to 1.12, 1.42, 2.1 to
-2.10, 2.12, 2.13, 2.15, 2.17 to 2.19, 3.6, 5.3, 6.1 to 6.9, 6.12, 6.13, 6.18 to 6.20, 6.22 to
-6.25, 6.33, 6.50, 6.57 to 6.59 and 13.5.
+"See also" references). 57 have a check today: SCR 1.1, 1.2, 1.4, 1.5, 1.9 to 1.12, 1.42, 2.1 to
+2.10, 2.12, 2.13, 2.15, 2.17 to 2.19, 3.6, 4.1 to 4.6, 5.3, 6.1 to 6.9, 6.12, 6.13, 6.18 to 6.20,
+6.22 to 6.25, 6.33, 6.50, 6.57 to 6.59 and 13.5.
 The others are placeholders that report nothing.
 
 ```python
 from xactflow import SCR
 
 len(SCR.all_rules())                                # 281
-[r.id for r in SCR.all_rules() if r.implemented]    # the 51 rules with a check
+[r.id for r in SCR.all_rules() if r.implemented]    # the 57 rules with a check
 ```
 
 `SCR.run_single_doc_checks(document)` and `SCR.run_post_config_checks(linked)` can be called on

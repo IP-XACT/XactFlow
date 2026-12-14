@@ -9,7 +9,7 @@ SCR.all_rules(), with no check logic yet.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple, Union
 
 import ipxact
 
@@ -84,6 +84,22 @@ def _bus_definitions_compatible(a: ipxact.VLNV, b: ipxact.VLNV, library) -> bool
     return b in _extends_ancestors(a, library) or a in _extends_ancestors(b, library)
 
 
+def _interface_references(
+    design: ipxact.Design,
+) -> Iterator[Tuple[str, str, Union[ipxact.ActiveInterface, ipxact.MonitorInterfaceRef]]]:
+    """Every activeInterface of the interconnections, then the monitoredActiveInterface and the
+    monitorInterfaces of the monitorInterconnections, as (element text, owner name, reference)."""
+    for interconnection in design.interconnections:
+        for active_interface in _active_interfaces(interconnection):
+            element = f"interconnection '{interconnection.name}' activeInterface"
+            yield element, interconnection.name, active_interface
+    for monitor in design.monitor_interconnections:
+        owner = f"monitorInterconnection '{monitor.name}'"
+        yield f"{owner} monitoredActiveInterface", monitor.name, monitor.monitored_active_interface
+        for monitor_interface in monitor.monitor_interfaces:
+            yield f"{owner} monitorInterface", monitor.name, monitor_interface
+
+
 @rule(
     id="SCR 2.1",
     table="B.2",
@@ -99,36 +115,33 @@ def _bus_definitions_compatible(a: ipxact.VLNV, b: ipxact.VLNV, library) -> bool
 )
 def _check_active_interfaces_exist(linked: "LinkedDesign") -> Iterator[Diagnostic]:
     design_instance_names = {instance.instance_name for instance in linked.design.component_instances}
-    for interconnection in linked.design.interconnections:
-        for active_interface in _active_interfaces(interconnection):
-            instance = linked.instances.get(active_interface.component_instance_ref)
-            if instance is None:
-                if active_interface.component_instance_ref in design_instance_names:
-                    continue 
-                yield Diagnostic(
-                    message=(
-                        f"interconnection '{interconnection.name}' activeInterface "
-                        f"componentInstanceRef '{active_interface.component_instance_ref}' "
-                        f"does not resolve to a component instance"
-                    ),
-                    severity=Severity.ERROR,
-                    location=f"{linked.vlnv}/{interconnection.name}",
-                    rule_id="SCR 2.1",
-                    rule_name="connectedIntfsMustExist",
-                )
+    for element, owner, reference in _interface_references(linked.design):
+        instance = linked.instances.get(reference.component_instance_ref)
+        if instance is None:
+            if reference.component_instance_ref in design_instance_names:
                 continue
-            if _find_bus_interface(instance, active_interface.bus_ref) is None:
-                yield Diagnostic(
-                    message=(
-                        f"interconnection '{interconnection.name}' activeInterface busRef "
-                        f"'{active_interface.bus_ref}' does not match a busInterface on "
-                        f"component instance '{instance.instance_name}'"
-                    ),
-                    severity=Severity.ERROR,
-                    location=f"{linked.vlnv}/{interconnection.name}",
-                    rule_id="SCR 2.1",
-                    rule_name="connectedIntfsMustExist",
-                )
+            yield Diagnostic(
+                message=(
+                    f"{element} componentInstanceRef '{reference.component_instance_ref}' "
+                    f"does not resolve to a component instance"
+                ),
+                severity=Severity.ERROR,
+                location=f"{linked.vlnv}/{owner}",
+                rule_id="SCR 2.1",
+                rule_name="connectedIntfsMustExist",
+            )
+            continue
+        if _find_bus_interface(instance, reference.bus_ref) is None:
+            yield Diagnostic(
+                message=(
+                    f"{element} busRef '{reference.bus_ref}' does not match a busInterface on "
+                    f"component instance '{instance.instance_name}'"
+                ),
+                severity=Severity.ERROR,
+                location=f"{linked.vlnv}/{owner}",
+                rule_id="SCR 2.1",
+                rule_name="connectedIntfsMustExist",
+            )
 
 
 @rule(

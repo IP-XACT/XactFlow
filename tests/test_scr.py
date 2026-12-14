@@ -2223,3 +2223,228 @@ def test_scr_6_20_checks_each_instance_with_its_configured_values():
             f"{TOP_DESIGN}/configured",
         )
     ]
+
+
+def _monitor_of(name, watched_mode, group=None):
+    bus_interface = _bus_interface(name, BUS_A, M.MONITOR)
+    bus_interface.monitor = ipxact.MonitorInterface(interface_mode=watched_mode, group=group)
+    return bus_interface
+
+
+def _system_of(name, mode, group):
+    bus_interface = _bus_interface(name, BUS_A, mode)
+    system = ipxact.SystemInterface(group=group)
+    if mode == M.SYSTEM:
+        bus_interface.system = system
+    else:
+        bus_interface.mirrored_system = system
+    return bus_interface
+
+
+def _monitor_interconnection(name, active, *monitors):
+    """active and each monitor are (instance name, bus interface name)."""
+    return ipxact.MonitorInterconnection(
+        name=name,
+        monitored_active_interface=ipxact.MonitorInterfaceRef(*active),
+        monitor_interfaces=[ipxact.MonitorInterfaceRef(*monitor) for monitor in monitors],
+    )
+
+
+def _link_monitored(components, interconnections=(), monitor_interconnections=()):
+    """Links a design instantiating each component once, named after it."""
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance(c.vlnv.name, c.vlnv) for c in components],
+        interconnections=list(interconnections),
+        monitor_interconnections=list(monitor_interconnections),
+    )
+    return link(design, _make_library(_bus_definition(BUS_A), *components))
+
+
+def test_scr_2_1_reports_monitor_interfaces_that_do_not_resolve():
+    cpu = _component(ipxact.VLNV("example.org", "ip", "cpu", "1.0"), _bus_interface("bif", BUS_A, M.INITIATOR))
+    probe = _component(ipxact.VLNV("example.org", "ip", "probe", "1.0"), _monitor_of("mon", M.INITIATOR))
+    linked = _link_monitored(
+        [cpu, probe],
+        monitor_interconnections=[
+            _monitor_interconnection("m0", ("ghost", "bif"), ("probe", "mon")),
+            _monitor_interconnection("m1", ("cpu", "bif"), ("probe", "nope")),
+        ],
+    )
+
+    assert _rule(linked.diagnostics, "SCR 2.1") == [
+        (
+            "monitorInterconnection 'm0' monitoredActiveInterface componentInstanceRef 'ghost' does not "
+            "resolve to a component instance",
+            "example.org:soc:top_design:1.0/m0",
+        ),
+        (
+            "monitorInterconnection 'm1' monitorInterface busRef 'nope' does not match a busInterface on "
+            "component instance 'probe'",
+            "example.org:soc:top_design:1.0/m1",
+        ),
+    ]
+    # m0 is left out, as its monitoredActiveInterface does not resolve; m1 is kept without the
+    # monitorInterface that does not.
+    assert [(m.name, m.monitor_interfaces) for m in linked.monitor_interconnections] == [("m1", [])]
+
+
+def test_scr_4_1_and_4_2_still_check_a_monitor_interconnection_with_a_reference_that_does_not_resolve():
+    cpu = _component(ipxact.VLNV("example.org", "ip", "cpu", "1.0"), _bus_interface("bif", BUS_A, M.INITIATOR))
+    probe = _component(ipxact.VLNV("example.org", "ip", "probe", "1.0"), _monitor_of("mon", M.INITIATOR))
+    linked = _link_monitored(
+        [cpu, probe],
+        monitor_interconnections=[
+            _monitor_interconnection("m0", ("probe", "mon"), ("probe", "typo")),
+            _monitor_interconnection("m1", ("probe", "mon"), ("cpu", "bif"), ("cpu", "typo")),
+        ],
+    )
+
+    assert [(d.rule_id, d.location) for d in linked.diagnostics if d.rule_id] == [
+        ("SCR 2.1", "example.org:soc:top_design:1.0/m0"),
+        ("SCR 2.1", "example.org:soc:top_design:1.0/m1"),
+        ("SCR 4.1", "example.org:soc:top_design:1.0/m0"),
+        ("SCR 4.1", "example.org:soc:top_design:1.0/m1"),
+        ("SCR 4.2", "example.org:soc:top_design:1.0/m1"),
+        ("SCR 4.5", "example.org:soc:top_design:1.0/probe/mon"),
+    ]
+
+
+def test_scr_4_1_reports_an_active_or_monitored_active_interface_that_is_a_monitor():
+    cpu = _component(ipxact.VLNV("example.org", "ip", "cpu", "1.0"), _monitor_of("mon", M.INITIATOR))
+    ram = _component(ipxact.VLNV("example.org", "ip", "ram", "1.0"), _bus_interface("bif", BUS_A, M.TARGET))
+    probe = _component(ipxact.VLNV("example.org", "ip", "probe", "1.0"), _monitor_of("mon", M.INITIATOR))
+    linked = _link_monitored(
+        [cpu, ram, probe],
+        interconnections=[_interconnection("conn0", _active_interface("cpu", "mon"), _active_interface("ram", "bif"))],
+        monitor_interconnections=[_monitor_interconnection("m0", ("probe", "mon"), ("cpu", "mon"))],
+    )
+
+    assert [message for message, _ in _rule(linked.diagnostics, "SCR 4.1")] == [
+        "interconnection 'conn0' activeInterface cpu/mon references a monitor interface, but it shall "
+        "reference an initiator, target, system, mirroredInitiator, mirroredTarget or mirroredSystem interface",
+        "monitorInterconnection 'm0' monitoredActiveInterface probe/mon references a monitor interface, but "
+        "it shall reference an initiator, target, system, mirroredInitiator, mirroredTarget or mirroredSystem "
+        "interface",
+    ]
+
+
+def test_scr_4_2_to_4_4_check_the_monitor_interfaces_against_the_monitored_one():
+    cpu = _component(ipxact.VLNV("example.org", "ip", "cpu", "1.0"), _bus_interface("bif", BUS_A, M.INITIATOR))
+    clocks = _component(ipxact.VLNV("example.org", "ip", "clocks", "1.0"), _system_of("clk", M.SYSTEM, "clock"))
+    probe = _component(
+        ipxact.VLNV("example.org", "ip", "probe", "1.0"),
+        _monitor_of("watch_init", M.INITIATOR),
+        _monitor_of("watch_target", M.TARGET),
+        _bus_interface("init", BUS_A, M.INITIATOR),
+        _monitor_of("watch_clk", M.SYSTEM, "clock"),
+        _monitor_of("watch_rst", M.SYSTEM, "reset"),
+        _monitor_of("watch_any", M.SYSTEM),
+    )
+    linked = _link_monitored(
+        [cpu, clocks, probe],
+        monitor_interconnections=[
+            _monitor_interconnection(
+                "m0", ("cpu", "bif"), ("probe", "watch_init"), ("probe", "watch_target"), ("probe", "init")
+            ),
+            _monitor_interconnection(
+                "m1", ("clocks", "clk"), ("probe", "watch_clk"), ("probe", "watch_rst"), ("probe", "watch_any")
+            ),
+        ],
+    )
+
+    assert _rules(linked, "SCR 4.2", "SCR 4.3", "SCR 4.4") == [
+        ("SCR 4.2", "monitorInterconnection 'm0' monitorInterface probe/init is an initiator interface, not a monitor interface"),
+        (
+            "SCR 4.3",
+            "monitorInterconnection 'm0' monitorInterface probe/watch_target has interfaceMode target, but "
+            "monitoredActiveInterface cpu/bif is an initiator interface",
+        ),
+        (
+            "SCR 4.4",
+            "monitorInterconnection 'm1' connects monitor interface probe/watch_rst to system interface "
+            "clocks/clk (group 'clock'), but the monitor interface has group 'reset'",
+        ),
+        (
+            "SCR 4.4",
+            "monitorInterconnection 'm1' connects monitor interface probe/watch_any to system interface "
+            "clocks/clk (group 'clock'), but the monitor interface has no group",
+        ),
+    ]
+
+
+def test_scr_4_5_reports_an_interface_in_two_monitor_interconnections():
+    cpu = _component(ipxact.VLNV("example.org", "ip", "cpu", "1.0"), _bus_interface("bif", BUS_A, M.INITIATOR))
+    probe = _component(
+        ipxact.VLNV("example.org", "ip", "probe", "1.0"), _monitor_of("a", M.INITIATOR), _monitor_of("b", M.INITIATOR)
+    )
+    linked = _link_monitored(
+        [cpu, probe],
+        monitor_interconnections=[
+            _monitor_interconnection("m0", ("cpu", "bif"), ("probe", "a"), ("probe", "b")),
+            _monitor_interconnection("m1", ("cpu", "bif"), ("probe", "b")),
+        ],
+    )
+
+    assert _rule(linked.diagnostics, "SCR 4.5") == [
+        (
+            "component instance 'cpu' bus interface 'bif' appears in more than one monitorInterconnection: m0, m1",
+            "example.org:soc:top_design:1.0/cpu/bif",
+        ),
+        (
+            "component instance 'probe' bus interface 'b' appears in more than one monitorInterconnection: m0, m1",
+            "example.org:soc:top_design:1.0/probe/b",
+        ),
+    ]
+
+
+def test_scr_4_5_counts_monitor_interconnections_not_their_names():
+    cpu = _component(ipxact.VLNV("example.org", "ip", "cpu", "1.0"), _bus_interface("bif", BUS_A, M.INITIATOR))
+    probe = _component(
+        ipxact.VLNV("example.org", "ip", "probe", "1.0"), _monitor_of("a", M.INITIATOR), _monitor_of("b", M.INITIATOR)
+    )
+    linked = _link_monitored(
+        [cpu, probe],
+        monitor_interconnections=[
+            _monitor_interconnection("m0", ("cpu", "bif"), ("probe", "a"), ("probe", "a")),
+            _monitor_interconnection("m0", ("cpu", "bif"), ("probe", "b")),
+        ],
+    )
+
+    # cpu/bif is in two elements that share a name; probe/a is twice in one element, which is
+    # still one monitorInterconnection.
+    assert _rule(linked.diagnostics, "SCR 4.5") == [
+        (
+            "component instance 'cpu' bus interface 'bif' appears in more than one monitorInterconnection: m0, m0",
+            "example.org:soc:top_design:1.0/cpu/bif",
+        ),
+    ]
+
+
+def test_scr_4_6_reports_a_monitor_port_that_is_not_an_input_or_provides():
+    monitor = _mapped_bus_interface(
+        "mon", M.MONITOR, ("A", "din"), ("B", "dout"), ("C", "dout"), ("D", "req"), ("E", "prov"), ("F", "missing")
+    )
+    monitor.monitor = ipxact.MonitorInterface(interface_mode=M.INITIATOR)
+    initiator = _mapped_bus_interface("bif", M.INITIATOR, ("B", "dout"))
+    component = _ported_component(
+        "probe",
+        _directed_port("din", D.IN),
+        _directed_port("dout", D.OUT),
+        _trans_port("req", I.REQUIRES),
+        _trans_port("prov", I.PROVIDES),
+        bus_interfaces=[monitor, initiator],
+    )
+
+    assert _single_doc(component, "SCR 4.6") == [
+        (
+            "monitor bus interface 'mon' maps port 'dout', which has direction out, but a port mapped in a "
+            "monitor interface shall have direction in",
+            "example.org:ip:probe:1.0/mon",
+        ),
+        (
+            "monitor bus interface 'mon' maps port 'req', which has initiative requires, but a port mapped "
+            "in a monitor interface shall have initiative provides",
+            "example.org:ip:probe:1.0/mon",
+        ),
+    ]
