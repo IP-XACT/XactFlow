@@ -372,24 +372,26 @@ def test_scr_1_5_reports_design_refs_that_are_not_designs():
     linked = link(_design([]), _make_library(sub, top), design_configuration=configuration)
 
     assert [d.message for d in _rule(linked, "SCR 1.5")] == [
-        "designConfiguration example.org:soc:top_cfg:1.0 designRef does not resolve to a design: "
-        "VLNV example.org:ip:sub:1.0 resolves to a Component, not a design",
-        "component example.org:ip:top:1.0 designInstantiation 'missing' designRef does not resolve to "
-        "a design: no document with VLNV example.org:soc:gone:1.0 was found in the library",
+        "designConfiguration example.org:soc:top_cfg:1.0 designRef references example.org:ip:sub:1.0, which is "
+        "a component, not a design",
+    ]
+    assert [d.message for d in _rule(linked, "SCR 1.2")] == [
+        "component example.org:ip:top:1.0 designInstantiation 'missing' designRef references "
+        "example.org:soc:gone:1.0, but no document with that VLNV was found in the library",
     ]
 
 
 def test_scr_1_5_checks_the_design_refs_of_the_instances_components_once_each():
-    gone = ipxact.VLNV("example.org", "soc", "gone", "1.0")
-    sub = _component("sub", design=gone)  # a hierarchical component whose design is missing
+    leaf = _component("leaf")
+    sub = _component("sub", design=leaf.vlnv)  # a hierarchical component whose designRef names a component
     top = _component("top", design=TOP_DESIGN)
 
-    linked = link(_design([_instance("s0", sub), _instance("s1", sub)]), _make_library(sub, top))
+    linked = link(_design([_instance("s0", sub), _instance("s1", sub)]), _make_library(leaf, sub, top))
 
     assert [(d.message, d.location) for d in _rule(linked, "SCR 1.5")] == [
         (
-            "component example.org:ip:sub:1.0 designInstantiation 'rtl_design' designRef does not resolve to a "
-            "design: no document with VLNV example.org:soc:gone:1.0 was found in the library",
+            "component example.org:ip:sub:1.0 designInstantiation 'rtl_design' designRef references "
+            "example.org:ip:leaf:1.0, which is a component, not a design",
             "example.org:ip:sub:1.0/rtl_design",
         )
     ]
@@ -406,13 +408,13 @@ def test_scr_1_2_checks_the_bus_interfaces_of_the_containing_component():
 
     assert [(d.message, d.location) for d in _rule(linked, "SCR 1.2")] == [
         (
-            "busInterface 'bif' busType references VLNV example.org:bus:bus_b:1.0, which does not resolve to a "
-            "busDefinition in the library",
+            "busInterface 'bif' busType references example.org:bus:bus_b:1.0, but no document with that VLNV was "
+            "found in the library",
             "example.org:ip:top:1.0/bif",
         ),
         (
-            "busInterface 'bif' abstractionRef references VLNV example.org:bus:missing_rtl:1.0, which does not "
-            "resolve to an abstractionDefinition in the library",
+            "busInterface 'bif' abstractionRef references example.org:bus:missing_rtl:1.0, but no document with "
+            "that VLNV was found in the library",
             "example.org:ip:top:1.0/bif",
         ),
     ]

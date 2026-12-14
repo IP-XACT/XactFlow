@@ -64,6 +64,29 @@ def test_unsupported_ipxact_document_type_is_recorded_as_a_warning_and_does_not_
     diagnostic = library.diagnostics[0]
     assert diagnostic.severity is Severity.WARNING
     assert diagnostic.rule_id is None
+    assert diagnostic.message.endswith("catalog documents are not supported yet")
+
+
+def test_an_ipxact_file_with_an_illegal_document_element_is_an_scr_1_10_error(tmp_path):
+    path = tmp_path / "port.xml"
+    path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ipxact:port xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2022">'
+        "<ipxact:name>p</ipxact:name></ipxact:port>\n"
+    )
+
+    library = Library.scan(files=[path])
+
+    assert [(d.rule_id, d.severity, d.message) for d in library.diagnostics] == [
+        (
+            "SCR 1.10",
+            Severity.ERROR,
+            f"skipped {path}: its document element is port, not one of component, design, "
+            "designConfiguration, busDefinition, abstractionDefinition, abstractor, generatorChain, "
+            "typeDefinitions, catalog",
+        )
+    ]
+    assert library.entries == {}
 
 
 def test_duplicate_vlnv_is_recorded_as_an_scr_1_1_error():

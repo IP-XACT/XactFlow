@@ -152,7 +152,7 @@ def _resolve_instances(linked: LinkedDesign) -> None:
             )
         component = linked.library.get_component(instance_ref.component_ref.vlnv)
         if component is None:
-            continue  # scr.rules._check_component_ref_is_component (SCR 1.9) reports why
+            continue  # SCR 1.2 (no document) or SCR 1.9 (not a component) reports why
         linked.instances[name] = LinkedInstance(
             instance_name=name,
             component=component,

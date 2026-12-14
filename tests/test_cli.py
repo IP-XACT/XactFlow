@@ -98,7 +98,7 @@ def test_link_reports_unresolvable_component_ref_and_exits_nonzero(capsys):
 
     assert exit_code == 1
     err = capsys.readouterr().err
-    assert "SCR 1.9" in err
+    assert "SCR 1.2" in err
 
 
 def test_link_does_not_duplicate_diagnostics_when_design_is_also_inside_lib(capsys):

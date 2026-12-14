@@ -45,12 +45,12 @@ def test_link_reports_unresolvable_component_ref():
     linked = link(design, library)
 
     assert "init0" not in linked.instances
-    scr_1_9 = [d for d in linked.diagnostics if d.rule_id == "SCR 1.9"]
-    assert len(scr_1_9) == 1
-    assert "does_not_exist" in scr_1_9[0].message or "init0" in scr_1_9[0].message
+    scr_1_2 = [d for d in linked.diagnostics if d.rule_id == "SCR 1.2"]
+    assert len(scr_1_2) == 1
+    assert "does_not_exist" in scr_1_2[0].message and "init0" in scr_1_2[0].message
 
     # the interconnection keeps its resolved endpoint, tgt0. init0 is in the design, only its
-    # component is missing: SCR 1.9 reports it, not SCR 2.1.
+    # component is missing: SCR 1.2 reports it, not SCR 2.1.
     assert len(linked.interconnections) == 1
     resolved_names = {e.instance.instance_name for e in linked.interconnections[0].endpoints}
     assert resolved_names == {"tgt0"}
@@ -84,8 +84,8 @@ def test_duplicate_instance_names_are_one_error_and_the_first_instance_is_linked
     assert linked.instances["init0"].source is first
 
 
-def test_scr_1_9_still_fires_for_a_duplicate_instance_name():
-    # SCR 1.9 checks each componentInstance's componentRef, whatever its name.
+def test_scr_1_2_still_fires_for_a_duplicate_instance_name():
+    # SCR 1.2 checks each componentInstance's componentRef, whatever its name.
     library = Library.scan(FIXTURES / "basic")
     design = _load_top_design(library)
     good_ref = design.component_instances[0].component_ref
@@ -100,9 +100,9 @@ def test_scr_1_9_still_fires_for_a_duplicate_instance_name():
 
     linked = link(design, library)
 
-    scr_1_9 = [d for d in linked.diagnostics if d.rule_id == "SCR 1.9"]
-    assert len(scr_1_9) == 1
-    assert "does_not_exist" in scr_1_9[0].message
+    scr_1_2 = [d for d in linked.diagnostics if d.rule_id == "SCR 1.2"]
+    assert len(scr_1_2) == 1
+    assert "does_not_exist" in scr_1_2[0].message
 
 
 def _vref(vlnv: ipxact.VLNV) -> ipxact.VLNVRef:

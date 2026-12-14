@@ -16,6 +16,17 @@ _XML_PARSER = etree.XMLParser(remove_comments=True)
 # IEEE 1685-2022's XML namespace. Files outside this namespace are not IP-XACT at all.
 _IPXACT_NAMESPACE = "http://www.accellera.org/XMLSchema/IPXACT/1685-2022"
 
+# The document elements SCR 1.10 allows. ipxact-compiler parses the first five; a file with one
+# of the others is legal but skipped with a warning.
+_PARSED_DOCUMENT_ELEMENTS = (
+    "component",
+    "design",
+    "designConfiguration",
+    "busDefinition",
+    "abstractionDefinition",
+)
+_UNPARSED_DOCUMENT_ELEMENTS = ("abstractor", "generatorChain", "typeDefinitions", "catalog")
+
 # Namespace prefixes of the other IP-XACT versions (1685-2009/2014, SPIRIT 1.x).
 _OTHER_IPXACT_NAMESPACE_PREFIXES = (
     "http://www.accellera.org/XMLSchema/IPXACT/",
@@ -193,6 +204,32 @@ class Library:
                     )
                 )
             return None  # well-formed XML, but not IP-XACT 1685-2022, skip.
+
+        element = etree.QName(root).localname
+        if element in _UNPARSED_DOCUMENT_ELEMENTS:
+            self.diagnostics.append(
+                Diagnostic(
+                    message=f"skipped {path}: {element} documents are not supported yet",
+                    severity=Severity.WARNING,
+                    location=str(path),
+                )
+            )
+            return None
+        if element not in _PARSED_DOCUMENT_ELEMENTS:
+            allowed = _PARSED_DOCUMENT_ELEMENTS + _UNPARSED_DOCUMENT_ELEMENTS
+            self.diagnostics.append(
+                Diagnostic(
+                    message=(
+                        f"skipped {path}: its document element is {element}, not one of "
+                        f"{', '.join(allowed)}"
+                    ),
+                    severity=Severity.ERROR,
+                    location=str(path),
+                    rule_id="SCR 1.10",
+                    rule_name="legalTopDocTypes",
+                )
+            )
+            return None
 
         try:
             document = ipxact.parse_element(root)

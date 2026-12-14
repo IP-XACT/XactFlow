@@ -71,7 +71,7 @@ def _check_ad_hoc_port_refs_exist(linked: "LinkedDesign") -> Iterator[Diagnostic
             instance = linked.instances.get(reference.component_instance_ref)
             if instance is None:
                 if reference.component_instance_ref in design_instance_names:
-                    continue  # the instance's component is missing: SCR 1.9 reports it
+                    continue  # the instance's component is missing: SCR 1.2 or SCR 1.9 reports it
                 problem = (
                     f"componentInstanceRef '{reference.component_instance_ref}' does not resolve "
                     f"to a component instance"
