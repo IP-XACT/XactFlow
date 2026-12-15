@@ -440,6 +440,90 @@ def test_initiator_to_target_connection_has_no_mode_diagnostics():
     assert linked.diagnostics == []
 
 
+def _connect_pairs(bus_definition, *pairs):
+    """Links a design connecting the bus interfaces of each pair, ((name, mode, group), (name,
+    mode, group)), one component per bus interface, all of the one bus definition."""
+    components, instances, interconnections = [], [], []
+    for index, pair in enumerate(pairs):
+        active_interfaces = []
+        for name, mode, group in pair:
+            bus_interface = _bus_interface("bif", bus_definition.vlnv, mode)
+            if mode == ipxact.InterfaceMode.SYSTEM:
+                bus_interface.system = ipxact.SystemInterface(group=group)
+            if mode == ipxact.InterfaceMode.MIRRORED_SYSTEM:
+                bus_interface.mirrored_system = ipxact.SystemInterface(group=group)
+            component = _component(ipxact.VLNV("example.org", "ip", name, "1.0"), bus_interface)
+            components.append(component)
+            instances.append(_instance(name, component.vlnv))
+            active_interfaces.append(_active_interface(name, "bif"))
+        interconnections.append(_interconnection(f"conn{index}", *active_interfaces))
+    design = _design(TOP_DESIGN, instances, interconnections)
+    return link(design, _make_library(bus_definition, *components))
+
+
+def test_scr_2_12_reports_a_direct_initiator_to_target_connection_on_a_bus_without_direct_connection():
+    bus = _bus_definition(BUS_A)
+    bus.direct_connection = False
+    M = ipxact.InterfaceMode
+    linked = _connect_pairs(
+        bus,
+        (("cpu", M.INITIATOR, None), ("ram", M.TARGET, None)),
+        (("dma", M.INITIATOR, None), ("xbar", M.MIRRORED_INITIATOR, None)),
+    )
+
+    assert _rule(linked.diagnostics, "SCR 2.12") == [
+        (
+            "interconnection 'conn0' connects initiator cpu/bif directly to target ram/bif, but bus "
+            "definition example.org:bus:bus_a:1.0 does not set directConnection to true",
+            "example.org:soc:top_design:1.0/conn0",
+        )
+    ]
+    direct = _connect_pairs(_bus_definition(BUS_A), (("cpu", M.INITIATOR, None), ("ram", M.TARGET, None)))
+    assert _rule(direct.diagnostics, "SCR 2.12") == []
+
+
+def test_scr_2_13_reports_a_system_and_a_mirrored_system_interface_of_different_groups():
+    M = ipxact.InterfaceMode
+    linked = _connect_pairs(
+        _bus_definition(BUS_A),
+        (("clk_src", M.SYSTEM, "clock"), ("clk_sink", M.MIRRORED_SYSTEM, "reset")),
+        (("rst_src", M.MIRRORED_SYSTEM, "reset"), ("rst_sink", M.SYSTEM, "reset")),
+    )
+
+    assert _rule(linked.diagnostics, "SCR 2.13") == [
+        (
+            "interconnection 'conn0' connects system interface clk_src/bif (group 'clock') to "
+            "mirrored-system interface clk_sink/bif (group 'reset'), but the groups differ",
+            "example.org:soc:top_design:1.0/conn0",
+        )
+    ]
+
+
+def test_scr_2_18_reports_an_excluded_port_the_component_does_not_have():
+    M = ipxact.InterfaceMode
+    cpu = _ported_component(
+        "cpu", _wire_port("req"), _wire_port("irq"), bus_interfaces=[_bus_interface("bif", BUS_A, M.INITIATOR)]
+    )
+    ram = _ported_component("ram", _wire_port("req"), bus_interfaces=[_bus_interface("bif", BUS_A, M.TARGET)])
+    cpu_end = _active_interface("cpu", "bif")
+    cpu_end.exclude_ports = [ipxact.TextValue(value="irq"), ipxact.TextValue(value="ghost")]
+    ram_end = _active_interface("ram", "bif")
+    ram_end.exclude_ports = [ipxact.TextValue(value="irq")]
+    design = _design(
+        TOP_DESIGN,
+        [_instance("cpu", cpu.vlnv), _instance("ram", ram.vlnv)],
+        [_interconnection("conn0", cpu_end, ram_end)],
+    )
+    linked = link(design, _make_library(_bus_definition(BUS_A), cpu, ram))
+
+    assert [message for message, _ in _rule(linked.diagnostics, "SCR 2.18")] == [
+        "interconnection 'conn0' activeInterface cpu/bif excludes port 'ghost', which component "
+        "example.org:ip:cpu:1.0 does not have",
+        "interconnection 'conn0' activeInterface ram/bif excludes port 'irq', which component "
+        "example.org:ip:ram:1.0 does not have",
+    ]
+
+
 def _connection_required(bus_interface):
     bus_interface.connection_required = True
     return bus_interface
