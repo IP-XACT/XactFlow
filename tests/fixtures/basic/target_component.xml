@@ -43,8 +43,8 @@
       <ipxact:name>target_mm</ipxact:name>
       <ipxact:addressBlock>
         <ipxact:name>regs</ipxact:name>
-        <ipxact:baseAddress>0x0</ipxact:baseAddress>
-        <ipxact:range>0x100</ipxact:range>
+        <ipxact:baseAddress>'h0</ipxact:baseAddress>
+        <ipxact:range>'h100</ipxact:range>
         <ipxact:width>32</ipxact:width>
       </ipxact:addressBlock>
     </ipxact:memoryMap>
