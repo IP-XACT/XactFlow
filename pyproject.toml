@@ -16,6 +16,7 @@ requires-python = ">=3.9"
 dependencies = [
     "ipxact-compiler>=0.2.0",
     "lxml",
+    "pyslang>=11.0.0",
 ]
 keywords = [
     "IP-XACT", "IEEE 1685", "XML", "Compiler",

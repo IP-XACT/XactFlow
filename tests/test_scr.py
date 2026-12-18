@@ -2448,3 +2448,239 @@ def test_scr_4_6_reports_a_monitor_port_that_is_not_an_input_or_provides():
             "example.org:ip:probe:1.0/mon",
         ),
     ]
+
+
+def test_scr_5_2_reports_a_user_or_generated_parameter_without_a_parameter_id():
+    component = _parameterized_component()
+    component.parameters += [
+        ipxact.Parameter(name="NO_ID", value=ipxact.Expression("1"), resolve="user"),
+        ipxact.Parameter(name="GEN", value=ipxact.Expression("1"), resolve="generated", parameter_id="GEN_ID"),
+        ipxact.Parameter(name="IMM", value=ipxact.Expression("1")),
+    ]
+    component.model.component_instantiations[0].module_parameters.append(
+        ipxact.ModuleParameter(name="MP", value=ipxact.Expression("1"), resolve="generated")
+    )
+
+    assert _rule(SCR.run_single_doc_checks(component), "SCR 5.2") == [
+        ('parameter \'MP\' has resolve="generated" but no parameterId', "example.org:ip:leaf:1.0/MP"),
+        ('parameter \'NO_ID\' has resolve="user" but no parameterId', "example.org:ip:leaf:1.0/NO_ID"),
+    ]
+
+
+def test_scr_5_14_reports_references_to_a_component_instantiation_parameter_from_outside_it():
+    component = _parameterized_component()  # componentInstantiation 'rtl' holds P_ID
+    component.parameters.append(ipxact.Parameter(name="OUT", value=ipxact.Expression('P_ID + 1 + $bits("P_ID")')))
+    component.model.component_instantiations[0].module_parameters.append(
+        ipxact.ModuleParameter(name="IN", value=ipxact.Expression("P_ID * 2"))  # inside 'rtl': allowed
+    )
+    component.model.component_instantiations.append(
+        ipxact.ComponentInstantiation(
+            name="other", module_parameters=[ipxact.ModuleParameter(name="Q", value=ipxact.Expression("P_ID"))]
+        )
+    )
+
+    assert _rule(SCR.run_single_doc_checks(component), "SCR 5.14") == [
+        (
+            "expression 'P_ID' in componentInstantiation 'other' refers to parameter 'P_ID' of "
+            "componentInstantiation 'rtl'",
+            "example.org:ip:leaf:1.0/rtl",
+        ),
+        (
+            "expression 'P_ID + 1 + $bits(\"P_ID\")' in the component refers to parameter 'P_ID' of "
+            "componentInstantiation 'rtl'",
+            "example.org:ip:leaf:1.0/rtl",
+        ),
+    ]
+
+
+def test_scr_5_14_accepts_a_parameter_id_that_two_component_instantiations_each_have():
+    def instantiation(name):
+        return ipxact.ComponentInstantiation(
+            name=name,
+            module_parameters=[
+                ipxact.ModuleParameter(name="W", value=ipxact.Expression("8"), parameter_id="W_ID"),
+                ipxact.ModuleParameter(name="X", value=ipxact.Expression("W_ID + 1")),
+            ],
+        )
+
+    component = _parameterized_component()
+    component.model.component_instantiations = [instantiation("vlog"), instantiation("vhdl")]
+    component.parameters.append(ipxact.Parameter(name="OUT", value=ipxact.Expression("W_ID")))
+
+    assert _rule(SCR.run_single_doc_checks(component), "SCR 5.14") == [
+        (
+            "expression 'W_ID' in the component refers to parameter 'W_ID' of componentInstantiations "
+            "'vlog' and 'vhdl'",
+            "example.org:ip:leaf:1.0/vlog",
+        )
+    ]
+
+
+def test_scr_5_28_reports_a_configurable_element_value_for_an_immediate_parameter():
+    component = _parameterized_component()
+    component.parameters[0].resolve = "user"  # WIDTH; BIF_W keeps the default, immediate
+
+    assert _rule(_configured(component, WIDTH_ID="16", BIF_W_ID="4").diagnostics, "SCR 5.28") == [
+        (
+            "configurableElementValue 'BIF_W_ID' of component instance 'u0' references parameter 'BIF_W' of "
+            "component example.org:ip:leaf:1.0, whose resolve is immediate",
+            "example.org:soc:top:1.0/u0",
+        )
+    ]
+
+
+
+
+def test_scr_5_18_reports_a_name_that_is_no_parameter_id_of_the_document():
+    component = _parameterized_component()
+    component.parameters += [
+        ipxact.Parameter(name="OK", value=ipxact.Expression("$clog2(WIDTH_ID) + 'h10"), parameter_id="OK_ID"),
+        ipxact.Parameter(name="ARR", value=ipxact.Expression("'{default: WIDTH_ID}"), parameter_id="ARR_ID"),
+        ipxact.Parameter(name="STR", value=ipxact.Expression('"GHOST"'), parameter_id="STR_ID"),
+        ipxact.Parameter(name="BAD", value=ipxact.Expression("'{1, GHOST}"), parameter_id="BAD_ID"),
+        ipxact.Parameter(name="PKG", value=ipxact.Expression("pkg::WIDTH"), parameter_id="PKG_ID"),
+    ]
+
+    assert [message for message, _ in _rule(SCR.run_single_doc_checks(component), "SCR 5.18")] == [
+        "expression ''{1, GHOST}' in Parameter 'BAD' refers to 'GHOST', which is not the parameterId of a "
+        "parameter in the document",
+        "expression 'pkg::WIDTH' in Parameter 'PKG' refers to 'pkg::WIDTH', which is not the parameterId of a "
+        "parameter in the document",
+    ]
+
+
+def test_scr_5_18_leaves_pattern_keys_and_cast_keywords():
+    component = _parameterized_component()
+    component.parameters += [
+        ipxact.Parameter(
+            name="CFG", value=ipxact.Expression("'{AddrWidth: 32, DataWidth: WIDTH_ID}"), parameter_id="CFG_ID"
+        ),
+        ipxact.Parameter(
+            name="NEST", value=ipxact.Expression("'{Bus: '{Width: 8}, Len: GHOST}"), parameter_id="NEST_ID"
+        ),
+        ipxact.Parameter(
+            name="TERN", value=ipxact.Expression("'{WIDTH_ID > 8 ? 1 : MISSING, 0}"), parameter_id="TERN_ID"
+        ),
+        ipxact.Parameter(
+            name="CAST",
+            value=ipxact.Expression("logic'(WIDTH_ID) + integer'(1) + $bits(string'(\"a\")) + $bits(type(WIDTH_ID))"),
+            parameter_id="CAST_ID",
+        ),
+    ]
+
+    # a key is a member name, but a value, or a name after ?, is a reference
+    assert [message for message, _ in _rule(SCR.run_single_doc_checks(component), "SCR 5.18")] == [
+        "expression ''{Bus: '{Width: 8}, Len: GHOST}' in Parameter 'NEST' refers to 'GHOST', which is not the "
+        "parameterId of a parameter in the document",
+        "expression ''{WIDTH_ID > 8 ? 1 : MISSING, 0}' in Parameter 'TERN' refers to 'MISSING', which is not the "
+        "parameterId of a parameter in the document",
+    ]
+
+
+def test_scr_5_19_reports_each_group_of_circular_parameter_references_once():
+    component = _parameterized_component()
+    component.parameters += [
+        ipxact.Parameter(name="A", value=ipxact.Expression("B_ID + 1"), parameter_id="A_ID"),
+        ipxact.Parameter(name="B", value=ipxact.Expression("C_ID"), parameter_id="B_ID"),
+        ipxact.Parameter(name="C", value=ipxact.Expression("A_ID * WIDTH_ID"), parameter_id="C_ID"),
+        ipxact.Parameter(name="SELF", value=ipxact.Expression("SELF_ID"), parameter_id="SELF_ID"),
+        # met first from a parameterId that is not their smallest
+        ipxact.Parameter(name="Y", value=ipxact.Expression("X_ID"), parameter_id="Y_ID"),
+        ipxact.Parameter(name="X", value=ipxact.Expression("Y_ID"), parameter_id="X_ID"),
+        ipxact.Parameter(name="Z3", value=ipxact.Expression("Z1_ID"), parameter_id="Z3_ID"),
+        ipxact.Parameter(name="Z1", value=ipxact.Expression("Z2_ID"), parameter_id="Z1_ID"),
+        ipxact.Parameter(name="Z2", value=ipxact.Expression("Z3_ID"), parameter_id="Z2_ID"),
+        # two loops through N_ID: one group, reported once
+        ipxact.Parameter(name="N", value=ipxact.Expression("M_ID + O_ID"), parameter_id="N_ID"),
+        ipxact.Parameter(name="M", value=ipxact.Expression("N_ID"), parameter_id="M_ID"),
+        ipxact.Parameter(name="O", value=ipxact.Expression("N_ID"), parameter_id="O_ID"),
+    ]
+
+    assert _rule(SCR.run_single_doc_checks(component), "SCR 5.19") == [
+        ("parameter references are circular: A_ID -> B_ID -> C_ID -> A_ID", "example.org:ip:leaf:1.0/A"),
+        ("parameter references are circular: M_ID -> N_ID -> M_ID", "example.org:ip:leaf:1.0/M"),
+        ("parameter references are circular: SELF_ID -> SELF_ID", "example.org:ip:leaf:1.0/SELF"),
+        ("parameter references are circular: X_ID -> Y_ID -> X_ID", "example.org:ip:leaf:1.0/X"),
+        ("parameter references are circular: Z1_ID -> Z2_ID -> Z3_ID -> Z1_ID", "example.org:ip:leaf:1.0/Z1"),
+    ]
+
+
+def test_scr_5_21_reports_an_array_default_of_the_wrong_size():
+    def array(name, value, *bounds):
+        return ipxact.Parameter(
+            name=name,
+            value=ipxact.Expression(value),
+            parameter_id=f"{name}_ID",
+            arrays=[ipxact.ArrayBound(left=ipxact.Expression(l), right=ipxact.Expression(r)) for l, r in bounds],
+        )
+
+    component = _parameterized_component()
+    component.parameters += [
+        array("GOOD", "'{'{1, 2}, '{3, 4}, '{5, 6}}", ("0", "2"), ("1", "0")),
+        array("SHORT", "'{1, 2}", ("WIDTH_ID-6", "0")),  # [2:0]: 3 items
+        array("RAGGED", "'{'{1, 2}, '{3}}", ("0", "1"), ("0", "1")),
+        array("FILLED", "'{default: 0}", ("0", "7")),
+        array("COPY", "GOOD_ID", ("0", "2"), ("1", "0")),
+    ]
+
+    assert _rule(SCR.run_single_doc_checks(component), "SCR 5.21") == [
+        (
+            "parameter 'SHORT' has the value \"'{1, 2}\", whose dimension 1 has 2 items, but its arrays "
+            "element gives that dimension 3",
+            "example.org:ip:leaf:1.0/SHORT",
+        ),
+        (
+            "parameter 'RAGGED' has the value \"'{'{1, 2}, '{3}}\", whose dimension 2 has 1 items, but its "
+            "arrays element gives that dimension 2",
+            "example.org:ip:leaf:1.0/RAGGED",
+        ),
+    ]
+
+
+def test_scr_5_17_reports_an_expression_that_is_not_systemverilog_and_5_18_leaves_it():
+    component = _parameterized_component()
+    component.parameters += [
+        ipxact.Parameter(name="HEX", value=ipxact.Expression("0x100"), parameter_id="HEX_ID"),
+        ipxact.Parameter(name="OPEN", value=ipxact.Expression("WIDTH_ID ?"), parameter_id="OPEN_ID"),
+        ipxact.Parameter(name="TWO", value=ipxact.Expression("1;"), parameter_id="TWO_ID"),
+        ipxact.Parameter(name="OK", value=ipxact.Expression("'{1, $clog2(WIDTH_ID)}"), parameter_id="OK_ID"),
+    ]
+    diagnostics = SCR.run_single_doc_checks(component)
+
+    assert [message for message, _ in _rule(diagnostics, "SCR 5.17")] == [
+        "expression '0x100' in Parameter 'HEX' is not SystemVerilog: it does not parse as one expression",
+        "expression 'WIDTH_ID ?' in Parameter 'OPEN' is not SystemVerilog: expected expression",
+        "expression '1;' in Parameter 'TWO' is not SystemVerilog: it does not parse as one expression",
+    ]
+    assert _rule(diagnostics, "SCR 5.18") == []
+
+
+def test_scr_5_17_accepts_a_data_type_where_a_type_parameter_value_can_be():
+    component = _parameterized_component()
+    component.parameters += [
+        ipxact.Parameter(name="T", value=ipxact.Expression("logic [WIDTH_ID-1:0]"), parameter_id="T_ID", resolve="user"),
+        ipxact.Parameter(name="U", value=ipxact.Expression("logic [3:0]"), parameter_id="U_ID", resolve="user"),
+        ipxact.Parameter(name="S", value=ipxact.Expression("my_struct_t"), parameter_id="S_ID", resolve="user"),
+    ]
+    component.model.component_instantiations[0].module_parameters += [
+        ipxact.ModuleParameter(name="T", value=ipxact.Expression("T_ID"), data_type="type"),
+        ipxact.ModuleParameter(name="S", value=ipxact.Expression("S_ID"), data_type="type"),
+    ]
+    diagnostics = SCR.run_single_doc_checks(component)
+
+    # U is not a type parameter: no moduleParameter with dataType="type" names it
+    assert [message for message, _ in _rule(diagnostics, "SCR 5.17")] == [
+        "expression 'logic [3:0]' in Parameter 'U' is not SystemVerilog: it does not parse as one expression"
+    ]
+    assert _rule(diagnostics, "SCR 5.18") == []  # my_struct_t is a type name, not a reference
+
+    def configured(name, value):
+        v = component.vlnv
+        reference = ipxact.VLNVRef(v.vendor, v.library, v.name, v.version, {"T_ID": ipxact.Expression(value)})
+        return ipxact.ComponentInstance(instance_name=name, component_ref=reference)
+
+    design = _design(TOP_DESIGN, [configured("u0", "logic [15:0]"), configured("u1", "logic [")], [])
+    assert [message for message, _ in _rule(SCR.run_single_doc_checks(design), "SCR 5.17")] == [
+        "expression 'logic [' in VLNVRef 'leaf' is not a SystemVerilog expression or data type: it does not "
+        "parse as one expression"
+    ]
