@@ -51,6 +51,18 @@
   </ipxact:memoryMaps>
 
   <ipxact:model>
+    <ipxact:views>
+      <ipxact:view>
+        <ipxact:name>rtl</ipxact:name>
+        <ipxact:componentInstantiationRef>rtl</ipxact:componentInstantiationRef>
+      </ipxact:view>
+    </ipxact:views>
+    <ipxact:instantiations>
+      <ipxact:componentInstantiation>
+        <ipxact:name>rtl</ipxact:name>
+        <ipxact:moduleName>target_comp</ipxact:moduleName>
+      </ipxact:componentInstantiation>
+    </ipxact:instantiations>
     <ipxact:ports>
       <ipxact:port>
         <ipxact:name>clk</ipxact:name>

@@ -1,8 +1,8 @@
 """IEEE 1685-2022 Annex B, Table B.6: Ports (59 rules, SCR 6.1-6.59).
 
-SCR 6.1 to 6.9, 6.12, 6.13, 6.19, 6.20, 6.22, 6.24, 6.25, 6.33 and 6.50, exercised by
-link.resolver, and SCR 6.18, 6.20, 6.23 and 6.57 to 6.59, checked on each document, are
-implemented. Every other rule in this table is registered via stub() so it is tracked and
+SCR 6.1 to 6.9, 6.12 to 6.16, 6.19, 6.20, 6.22, 6.24, 6.25, 6.33, 6.50 and 6.56, exercised by
+link.resolver, and SCR 6.18, 6.20, 6.23, 6.26, 6.28 and 6.57 to 6.59, checked on each document,
+are implemented. Every other rule in this table is registered via stub() so it is tracked and
 discoverable through SCR.all_rules(), with no check logic yet.
 """
 
@@ -500,6 +500,52 @@ def _mode_constraints(
         return next((s.constraints for s in definition.on_system if s.group == group), None)
     return None
 
+
+
+def _mode_element(bus_interface: ipxact.BusInterface) -> str:
+    """The element of a logical port _mode_constraints looks up, e.g. "onSystem group 'g'"."""
+    mode = _UNMIRRORED.get(bus_interface.mode, bus_interface.mode)
+    if mode is ipxact.InterfaceMode.SYSTEM:
+        system = bus_interface.system or bus_interface.mirrored_system
+        return f"onSystem group '{system.group if system is not None else ''}'"
+    element = "onInitiator" if mode is ipxact.InterfaceMode.INITIATOR else "onTarget"
+    return f"{element}, as the interface is mirrored" if bus_interface.mode in _UNMIRRORED else element
+
+
+def _phantom(port: ipxact.Port) -> bool:
+    if port.wire is not None:
+        return port.wire.direction is ipxact.Direction.PHANTOM
+    if port.transactional is not None:
+        return port.transactional.initiative is ipxact.Initiative.PHANTOM
+    if port.structured is not None:
+        return port.structured.direction is ipxact.Direction.PHANTOM or bool(port.structured.phantom)
+    return False
+
+
+
+
+def _path(port: str, sub_port_refs: Sequence[ipxact.SubPortReference]) -> str:
+    return ".".join([port] + [r.sub_port_ref for r in sub_port_refs])
+
+
+def _misplaced_part_selects(
+    port: str, sub_port_refs: Sequence[ipxact.SubPortReference], part_select: Optional[ipxact.PartSelect]
+) -> Iterator[str]:
+    """For SCR 6.56: what is wrong with where a reference's partSelects are, one text each, to follow
+    the path of the reference."""
+    names = [port] + [r.sub_port_ref for r in sub_port_refs]
+    rule = "a partSelect shall apply only to the (sub)port the path ends at"
+    for i, reference in enumerate(sub_port_refs[:-1]):
+        if reference.part_select is not None:
+            yield (
+                f"with a partSelect on '{'.'.join(names[: i + 2])}', which is not the end of the "
+                f"path: {rule}"
+            )
+    if sub_port_refs and part_select is not None and sub_port_refs[-1].part_select is not None:
+        yield (
+            f"with a partSelect both on the reference and on its last subPortReference "
+            f"'{sub_port_refs[-1].sub_port_ref}': {rule}, once"
+        )
 
 @dataclass
 class _MappedElement:
@@ -1139,7 +1185,7 @@ def _check_logical_transactional_port_mapped_to_transactional(linked: "LinkedDes
         )
 
 
-stub(
+@rule(
     id="SCR 6.14",
     table="B.6",
     name="LogPortSystemRefExists",
@@ -1151,8 +1197,44 @@ stub(
         "abstraction definition containing the onSystem element."
     ),
 )
+def _check_on_system_groups_defined(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked once per abstraction definition that a bus interface of a component of the design
+    references (see _components), against the bus definition its busType references; a document
+    that is not in the library is SCR 1.2's to report. One diagnostic per logical port and group.
+    """
+    seen = set()
+    for component in _components(linked):
+        for bus_interface in component.bus_interfaces:
+            for abstraction_type in bus_interface.abstraction_types:
+                definition = linked.library.get_abstraction_definition(abstraction_type.abstraction_ref.vlnv)
+                if definition is None or definition.vlnv in seen:
+                    continue
+                seen.add(definition.vlnv)
+                bus_definition = linked.library.get_bus_definition(definition.bus_type.vlnv)
+                if bus_definition is None:
+                    continue
+                names = [name.value for name in bus_definition.system_group_names]
+                for logical_port in definition.ports:
+                    port = logical_port.wire or logical_port.transactional
+                    groups = dict.fromkeys(s.group for s in port.on_system) if port is not None else {}
+                    for group in groups:
+                        if group in names:
+                            continue
+                        named = ", ".join(f"'{n}'" for n in names) if names else "none"
+                        yield Diagnostic(
+                            message=(
+                                f"abstraction definition {definition.vlnv} gives logical port "
+                                f"'{logical_port.logical_name}' an onSystem element of group '{group}', which is "
+                                f"not a systemGroupName of bus definition {bus_definition.vlnv} (it names {named})"
+                            ),
+                            severity=Severity.ERROR,
+                            location=f"{definition.vlnv}/{logical_port.logical_name}",
+                            rule_id="SCR 6.14",
+                            rule_name="LogPortSystemRefExists",
+                        )
 
-stub(
+
+@rule(
     id="SCR 6.15",
     table="B.6",
     name="SystemGroupDefined",
@@ -1164,8 +1246,37 @@ stub(
         "interface containing the onSystem element."
     ),
 )
+def _check_system_groups_defined(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked once per component of the design (see _components), against the bus definition the
+    bus interface's busType references; one that is not in the library is SCR 1.2's to report. The
+    rule names the system element only: the group of a mirroredSystem or monitor interface connected
+    to a system interface has to match that interface's (SCR 2.13 and 4.4).
+    """
+    for component in _components(linked):
+        for bus_interface in component.bus_interfaces:
+            if bus_interface.system is None:
+                continue
+            bus_definition = linked.library.get_bus_definition(bus_interface.bus_type.vlnv)
+            if bus_definition is None:
+                continue
+            names = [name.value for name in bus_definition.system_group_names]
+            group = bus_interface.system.group
+            if group in names:
+                continue
+            named = ", ".join(f"'{n}'" for n in names) if names else "none"
+            yield Diagnostic(
+                message=(
+                    f"busInterface '{bus_interface.name}' (system) names group '{group}', which is not a "
+                    f"systemGroupName of bus definition {bus_definition.vlnv} (it names {named})"
+                ),
+                severity=Severity.ERROR,
+                location=f"{component.vlnv}/{bus_interface.name}",
+                rule_id="SCR 6.15",
+                rule_name="SystemGroupDefined",
+            )
 
-stub(
+
+@rule(
     id="SCR 6.16",
     table="B.6",
     name="CantMapIllegalPresencePort",
@@ -1182,6 +1293,36 @@ stub(
         "of the port in the port map."
     ),
 )
+def _check_illegal_logical_ports_not_mapped(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """Checked once per component of the design (see _port_maps), once per logical port of each
+    abstractionType. The presence is looked up as for SCR 6.8 (see _mode_constraints). A monitor
+    interface is of mode monitor, for which an abstraction definition gives no presence, so it is
+    not checked. Any port map that names the logical port counts, an informative one or a
+    logicalTieOff too: the port appears in the port map.
+    """
+    reported = set()
+    for mapped in _port_maps(linked):
+        logical_port = mapped.logical_port
+        if logical_port is None:
+            continue
+        constraints = _mode_constraints(logical_port, mapped.bus_interface)
+        if constraints is None or constraints.presence is not ipxact.Presence.ILLEGAL:
+            continue
+        key = (mapped.location, id(mapped.abstraction_type), logical_port.logical_name)
+        if key in reported:
+            continue
+        reported.add(key)
+        yield Diagnostic(
+            message=(
+                f"{mapped.interface} maps logical port '{logical_port.logical_name}', which abstraction definition "
+                f"{mapped.definition.vlnv} makes illegal in {_mode_element(mapped.bus_interface)}"
+            ),
+            severity=Severity.ERROR,
+            location=mapped.location,
+            rule_id="SCR 6.16",
+            rule_name="CantMapIllegalPresencePort",
+        )
+
 
 stub(
     id="SCR 6.17",
@@ -1571,7 +1712,7 @@ def _check_tied_default_has_default(linked: "LinkedDesign") -> Iterator[Diagnost
             )
 
 
-stub(
+@rule(
     id="SCR 6.26",
     table="B.6",
     name="ViewlessComponentRestriction",
@@ -1579,6 +1720,27 @@ stub(
     post_config=True,
     description="A component without views shall contain only phantom ports.",
 )
+def _check_viewless_component_has_only_phantom_ports(subject: object) -> Iterator[Diagnostic]:
+    """Checked on each component document: views and ports are not configurable, so the linked
+    design adds nothing. A wire port is phantom by its direction, a transactional one by its
+    initiative, a struct or union by its direction and an interface by its phantom attribute.
+    """
+    if not isinstance(subject, ipxact.Component) or subject.model is None or subject.model.views:
+        return
+    ports = [port.name for port in subject.model.ports if not _phantom(port)]
+    if ports:
+        yield Diagnostic(
+            message=(
+                f"component has no views, but its port{'s' if len(ports) > 1 else ''} "
+                f"{', '.join(repr(p) for p in ports)} {'are' if len(ports) > 1 else 'is'} not phantom: "
+                f"a component without views shall contain only phantom ports"
+            ),
+            severity=Severity.ERROR,
+            location=str(subject.vlnv),
+            rule_id="SCR 6.26",
+            rule_name="ViewlessComponentRestriction",
+        )
+
 
 stub(
     id="SCR 6.27",
@@ -1589,7 +1751,7 @@ stub(
     description="If isVirtual is true in a componentInstantiation element, then views referencing that componentInstantiation shall contain only phantom ports.",
 )
 
-stub(
+@rule(
     id="SCR 6.28",
     table="B.6",
     name="StructuredDirectionMatch",
@@ -1597,6 +1759,56 @@ stub(
     post_config=False,
     description="All values of all direction elements contained within wire, structured, and union elements within a structured element shall be equal.",
 )
+def _check_structured_directions_match(document: object) -> Iterator[Diagnostic]:
+    """Checked for each struct or union that is not inside another one: a port's, or a subPort's
+    of an interface. Its own direction and those of the wire, struct and union subPorts inside it,
+    at every level, shall be equal; a struct or union without a direction element adds none. An
+    interface has no direction element, so the subPorts of an interface, e.g. the signals of a
+    SystemVerilog modport, are not compared with each other; a struct or union among them is
+    checked on its own. One diagnostic per struct or union.
+    """
+    if not isinstance(document, ipxact.Component) or document.model is None:
+        return
+
+    def directions(path: str, structured: ipxact.StructuredPort) -> Iterator[Tuple[str, ipxact.Direction]]:
+        if structured.direction is not None:
+            yield path, structured.direction
+        for sub_port in structured.sub_ports:
+            sub_path = f"{path}.{sub_port.name}"
+            if sub_port.wire is not None:
+                yield sub_path, sub_port.wire.direction
+            elif sub_port.structured is not None and sub_port.structured.struct_type != "interface":
+                yield from directions(sub_path, sub_port.structured)
+
+    def scopes(path: str, structured: ipxact.StructuredPort) -> Iterator[Tuple[str, ipxact.StructuredPort]]:
+        if structured.struct_type != "interface":
+            yield path, structured
+            return
+        for sub_port in structured.sub_ports:
+            if sub_port.structured is not None:
+                yield from scopes(f"{path}.{sub_port.name}", sub_port.structured)
+
+    for port in document.model.ports:
+        if port.structured is None:
+            continue
+        for path, structured in scopes(port.name, port.structured):
+            by_direction: Dict[str, List[str]] = {}
+            for where, direction in directions(path, structured):
+                by_direction.setdefault(direction.value, []).append(f"'{where}'")
+            if len(by_direction) < 2:
+                continue
+            yield Diagnostic(
+                message=(
+                    f"structured port '{path}' is a {structured.struct_type} whose directions differ: "
+                    + "; ".join(f"{d} for {', '.join(paths)}" for d, paths in by_direction.items())
+                    + ". All shall be equal"
+                ),
+                severity=Severity.ERROR,
+                location=f"{document.vlnv}/{path}",
+                rule_id="SCR 6.28",
+                rule_name="StructuredDirectionMatch",
+            )
+
 
 stub(
     id="SCR 6.29",
@@ -1947,7 +2159,7 @@ stub(
     description="The indices of a partSelect element applied to a port reference shall select elements in the dimensions of that referenced port.",
 )
 
-stub(
+@rule(
     id="SCR 6.56",
     table="B.6",
     name="partSelectRangeOnLeaves",
@@ -1955,6 +2167,50 @@ stub(
     post_config=True,
     description="In a reference to a structured port, explicit partSelect or implicit range element shall be applied only to the leave ports in the port reference.",
 )
+def _check_part_selects_on_leaves(linked: "LinkedDesign") -> Iterator[Diagnostic]:
+    """The text's "leave ports" is read as leaf ports: the (sub)port a reference's path ends at. So a
+    partSelect may be on the last subPortReference, or on the reference itself, which then applies
+    to that last (sub)port (see _connected_port), but not on both, nor on a subPortReference that is
+    not the last. A reference without subPortReferences ends at the port itself. Checked on the
+    port maps of the components of the design (see _components) and on the design's adHocConnection
+    port references. Only where the partSelects are is checked, so a path that does not resolve is
+    checked too; the path is left to the rules about references.
+    """
+    for component in _components(linked):
+        for bus_interface in component.bus_interfaces:
+            for abstraction_type in bus_interface.abstraction_types:
+                for port_map in abstraction_type.port_maps:
+                    if port_map.physical_port is None:
+                        continue
+                    for problem in _misplaced_part_selects(port_map.physical_port, port_map.sub_port_refs, port_map.part_select):
+                        yield Diagnostic(
+                            message=(
+                                f"busInterface '{bus_interface.name}' ({bus_interface.mode.value}) maps logical port "
+                                f"'{port_map.logical_port}' to port '{_path(port_map.physical_port, port_map.sub_port_refs)}' "
+                                f"{problem}"
+                            ),
+                            severity=Severity.ERROR,
+                            location=f"{component.vlnv}/{bus_interface.name}",
+                            rule_id="SCR 6.56",
+                            rule_name="partSelectRangeOnLeaves",
+                        )
+    for ad_hoc in linked.design.ad_hoc_connections:
+        references: List[Tuple[str, Union[ipxact.InternalPortReference, ipxact.ExternalPortReference]]] = [
+            (f"{r.component_instance_ref}/", r) for r in ad_hoc.internal_port_references
+        ] + [("external port ", r) for r in ad_hoc.external_port_references]
+        for owner, reference in references:
+            for problem in _misplaced_part_selects(reference.port_ref, reference.sub_port_refs, reference.part_select):
+                yield Diagnostic(
+                    message=(
+                        f"adHocConnection '{ad_hoc.name}' references "
+                        f"{owner}{_path(reference.port_ref, reference.sub_port_refs)} {problem}"
+                    ),
+                    severity=Severity.ERROR,
+                    location=f"{linked.vlnv}/{ad_hoc.name}",
+                    rule_id="SCR 6.56",
+                    rule_name="partSelectRangeOnLeaves",
+                )
+
 
 @rule(
     id="SCR 6.57",

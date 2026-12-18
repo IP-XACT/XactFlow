@@ -2225,6 +2225,235 @@ def test_scr_6_20_checks_each_instance_with_its_configured_values():
     ]
 
 
+# SCR 6.14 to 6.16, 6.26, 6.28 and 6.56.
+
+
+def test_scr_6_14_reports_an_on_system_group_the_bus_definition_does_not_name():
+    bus = _bus_definition(BUS_A)
+    bus.system_group_names = [ipxact.TextValue("clock")]
+    abstraction = _abstraction(
+        _logical("CLK", on_system=[("clock", _on("in")), ("reset", _on("in"))]),
+        _logical("RST", on_system=[("reset", _on("in")), ("reset", _on("out"))]),  # reported once
+        _logical("DATA", on_initiator=_on("out")),
+    )
+    a = _ported_component("a", bus_interfaces=[_mapped_bus_interface("bif", M.INITIATOR)])
+    b = _ported_component("b", bus_interfaces=[_mapped_bus_interface("bif", M.TARGET)])  # same definitions
+
+    linked = _link_components(a, b, documents=[abstraction, bus])
+
+    assert [(d.message, d.location) for d in linked.diagnostics if d.rule_id == "SCR 6.14"] == [
+        (
+            f"abstraction definition {ABS_A} gives logical port 'CLK' an onSystem element of group 'reset', "
+            f"which is not a systemGroupName of bus definition {BUS_A} (it names 'clock')",
+            f"{ABS_A}/CLK",
+        ),
+        (
+            f"abstraction definition {ABS_A} gives logical port 'RST' an onSystem element of group 'reset', "
+            f"which is not a systemGroupName of bus definition {BUS_A} (it names 'clock')",
+            f"{ABS_A}/RST",
+        ),
+    ]
+
+
+def test_scr_6_15_reports_a_system_interface_of_a_group_the_bus_definition_does_not_name():
+    bus = _bus_definition(BUS_A)
+    bus.system_group_names = [ipxact.TextValue("clock"), ipxact.TextValue("reset")]
+    a = _component(
+        ipxact.VLNV("example.org", "ip", "a", "1.0"),
+        _system_of("clk", M.SYSTEM, "clock"),
+        _system_of("pwr", M.SYSTEM, "power"),
+        _system_of("mirrored", M.MIRRORED_SYSTEM, "power"),  # the rule names the system element only
+    )
+    no_groups = _component(ipxact.VLNV("example.org", "ip", "b", "1.0"), _system_of("clk", M.SYSTEM, "clock"))
+    other_bus = _bus_definition(BUS_B)
+    no_groups.bus_interfaces[0].bus_type = _vlnv_ref(BUS_B)
+
+    linked = _link_components(a, no_groups, documents=[bus, other_bus])
+
+    assert [(d.message, d.location) for d in linked.diagnostics if d.rule_id == "SCR 6.15"] == [
+        (
+            f"busInterface 'pwr' (system) names group 'power', which is not a systemGroupName of bus definition "
+            f"{BUS_A} (it names 'clock', 'reset')",
+            "example.org:ip:a:1.0/pwr",
+        ),
+        (
+            f"busInterface 'clk' (system) names group 'clock', which is not a systemGroupName of bus definition "
+            f"{BUS_B} (it names none)",
+            "example.org:ip:b:1.0/clk",
+        ),
+    ]
+
+
+def test_scr_6_16_reports_a_logical_port_mapped_where_it_is_illegal():
+    illegal = _on(presence=ipxact.Presence.ILLEGAL)
+    abstraction = _abstraction(
+        _logical("IRQ", on_initiator=illegal, on_target=_on("out"), on_system=[("clock", illegal)]),
+        _logical("DATA", on_initiator=_on("out"), on_target=_on("in")),
+    )
+    tie_off = ipxact.PortMap(logical_port="IRQ", logical_tie_off=ipxact.Expression("0"))
+    initiator = _mapped_bus_interface("init", M.INITIATOR, ("IRQ", "o"), ("DATA", "o"))
+    initiator.abstraction_types[0].port_maps.append(tie_off)  # reported once per abstractionType
+    system = _mapped_bus_interface("sys", M.SYSTEM, ("IRQ", "o"))
+    system.system = ipxact.SystemInterface(group="clock")
+    monitor = _mapped_bus_interface("mon", M.MONITOR, ("IRQ", "o"))
+    monitor.monitor = ipxact.MonitorInterface(interface_mode=M.INITIATOR)  # mode monitor: not checked
+    a = _ported_component(
+        "a",
+        _directed_port("o", D.OUT),
+        bus_interfaces=[
+            initiator,
+            _mapped_bus_interface("mirr", M.MIRRORED_INITIATOR, ("IRQ", "o")),  # looked up as initiator
+            _mapped_bus_interface("tgt", M.TARGET, ("IRQ", "o")),  # optional on targets
+            system,
+            monitor,
+        ],
+    )
+
+    linked = _link_components(a, documents=[abstraction])
+
+    assert _rules(linked, "SCR 6.16") == [
+        ("SCR 6.16", f"busInterface 'init' (initiator) maps logical port 'IRQ', which abstraction definition {ABS_A} makes illegal in onInitiator"),
+        (
+            "SCR 6.16",
+            f"busInterface 'mirr' (mirroredInitiator) maps logical port 'IRQ', which abstraction definition "
+            f"{ABS_A} makes illegal in onInitiator, as the interface is mirrored",
+        ),
+        ("SCR 6.16", f"busInterface 'sys' (system) maps logical port 'IRQ', which abstraction definition {ABS_A} makes illegal in onSystem group 'clock'"),
+    ]
+
+
+def test_scr_6_26_reports_the_ports_of_a_component_without_views_that_are_not_phantom():
+    phantom_interface = _structured_port("intf", struct_type="interface", packed=False)
+    phantom_interface.structured.phantom = True
+    phantom_struct = _structured_port("st")
+    phantom_struct.structured.direction = D.PHANTOM
+    ports = [
+        _directed_port("i", D.IN),
+        _directed_port("ph", D.PHANTOM),
+        ipxact.Port(name="t", transactional=ipxact.TransactionalPort(initiative=I.PHANTOM)),
+        ipxact.Port(name="tr", transactional=ipxact.TransactionalPort(initiative=I.REQUIRES)),
+        phantom_interface,
+        phantom_struct,
+        _structured_port("live", struct_type="interface", packed=False),
+    ]
+    viewless = _ported_component("viewless", *ports)
+    with_views = _ported_component("with_views", *ports, design=TOP_DESIGN)
+    no_model = ipxact.Component(vlnv=ipxact.VLNV("example.org", "ip", "no_model", "1.0"))
+
+    assert _single_doc(viewless, "SCR 6.26") == [
+        (
+            "component has no views, but its ports 'i', 'tr', 'live' are not phantom: a component without views "
+            "shall contain only phantom ports",
+            "example.org:ip:viewless:1.0",
+        )
+    ]
+    assert _single_doc(with_views, "SCR 6.26") == _single_doc(no_model, "SCR 6.26") == []
+
+
+def _directed_struct(name, direction, *sub_ports, struct_type="struct"):
+    structured = _structured(struct_type=struct_type, packed=struct_type != "interface", sub_ports=sub_ports)
+    structured.direction = direction
+    return ipxact.SubPort(name=name, structured=structured)
+
+
+def _wire_sub_port(name, direction):
+    return ipxact.SubPort(name=name, wire=ipxact.WirePort(direction=direction))
+
+
+def test_scr_6_28_reports_a_struct_whose_directions_differ():
+    same = _directed_struct("same", D.OUT, _wire_sub_port("a", D.OUT), _directed_struct("in", D.OUT, _wire_sub_port("b", D.OUT)))
+    mixed = _directed_struct("mixed", D.IN, _wire_sub_port("a", D.IN), _directed_struct("inner", D.IN, _wire_sub_port("b", D.OUT)))
+    no_direction = _directed_struct("nodir", None, _wire_sub_port("a", D.IN), _wire_sub_port("b", D.IN))
+    modport = _directed_struct(
+        "bus_if",
+        None,
+        _wire_sub_port("req", D.OUT),  # an interface's subPorts are not compared with each other
+        _wire_sub_port("gnt", D.IN),
+        _directed_struct("pkt", D.OUT, _wire_sub_port("x", D.OUT), _wire_sub_port("y", D.IN)),  # checked on its own
+        struct_type="interface",
+    )
+    union = _directed_struct("u", D.IN, _wire_sub_port("a", D.OUT), struct_type="union")
+    a = _ported_component(
+        "a",
+        *(ipxact.Port(name=s.name, structured=s.structured) for s in (same, mixed, no_direction, modport, union)),
+    )
+
+    assert _single_doc(a, "SCR 6.28") == [
+        (
+            "structured port 'mixed' is a struct whose directions differ: in for 'mixed', 'mixed.a', 'mixed.inner'; "
+            "out for 'mixed.inner.b'. All shall be equal",
+            "example.org:ip:a:1.0/mixed",
+        ),
+        (
+            "structured port 'bus_if.pkt' is a struct whose directions differ: out for 'bus_if.pkt', "
+            "'bus_if.pkt.x'; in for 'bus_if.pkt.y'. All shall be equal",
+            "example.org:ip:a:1.0/bus_if.pkt",
+        ),
+        (
+            "structured port 'u' is a union whose directions differ: in for 'u'; out for 'u.a'. All shall be equal",
+            "example.org:ip:a:1.0/u",
+        ),
+    ]
+
+
+def _path_ref(reference, *steps):
+    """Gives reference the subPortReferences steps, each a name or (name, (left, right)) with a partSelect."""
+    reference.sub_port_refs = [
+        ipxact.SubPortReference(
+            sub_port_ref=step[0], part_select=ipxact.PartSelect(range=_bound(ipxact.Range, *step[1]))
+        )
+        if isinstance(step, tuple)
+        else ipxact.SubPortReference(sub_port_ref=step)
+        for step in steps
+    ]
+    return reference
+
+
+def test_scr_6_56_reports_a_part_select_that_is_not_at_the_end_of_the_path():
+    own = ipxact.PartSelect(range=_bound(ipxact.Range, 3, 0))
+    end = _path_ref(ipxact.PortMap(logical_port="A", physical_port="req"), "hdr", ("addr", (3, 0)))
+    own_only = _path_ref(ipxact.PortMap(logical_port="B", physical_port="req", part_select=own), "hdr", "addr")
+    middle = _path_ref(ipxact.PortMap(logical_port="C", physical_port="req"), ("hdr", (1, 0)), "addr")
+    both = _path_ref(ipxact.PortMap(logical_port="D", physical_port="req", part_select=own), "hdr", ("addr", (3, 0)))
+    no_path = ipxact.PortMap(logical_port="E", physical_port="vec", part_select=own)  # ends at the port itself
+    bif = _mapped_bus_interface("bif", M.INITIATOR)
+    bif.abstraction_types[0].port_maps = [end, own_only, middle, both, no_path]
+    a = _ported_component("a", bus_interfaces=[bif])
+    internal = _path_ref(_port_ref("u0", "req"), ("hdr", (1, 0)), "addr")
+    external = _path_ref(ipxact.ExternalPortReference(port_ref="top_req", part_select=own), "hdr", ("addr", (3, 0)))
+    design = ipxact.Design(
+        vlnv=TOP_DESIGN,
+        component_instances=[_instance("u0", a.vlnv)],
+        ad_hoc_connections=[_ad_hoc("c0", internal, external)],
+    )
+
+    linked = link(design, _make_library(a))
+
+    leaf = "a partSelect shall apply only to the (sub)port the path ends at"
+    assert [(d.message, d.location) for d in linked.diagnostics if d.rule_id == "SCR 6.56"] == [
+        (
+            f"busInterface 'bif' (initiator) maps logical port 'C' to port 'req.hdr.addr' with a partSelect on "
+            f"'req.hdr', which is not the end of the path: {leaf}",
+            "example.org:ip:a:1.0/bif",
+        ),
+        (
+            f"busInterface 'bif' (initiator) maps logical port 'D' to port 'req.hdr.addr' with a partSelect both on the "
+            f"reference and on its last subPortReference 'addr': {leaf}, once",
+            "example.org:ip:a:1.0/bif",
+        ),
+        (
+            f"adHocConnection 'c0' references u0/req.hdr.addr with a partSelect on 'req.hdr', which is not the "
+            f"end of the path: {leaf}",
+            f"{TOP_DESIGN}/c0",
+        ),
+        (
+            f"adHocConnection 'c0' references external port top_req.hdr.addr with a partSelect both on the "
+            f"reference and on its last subPortReference 'addr': {leaf}, once",
+            f"{TOP_DESIGN}/c0",
+        ),
+    ]
+
+
 def _monitor_of(name, watched_mode, group=None):
     bus_interface = _bus_interface(name, BUS_A, M.MONITOR)
     bus_interface.monitor = ipxact.MonitorInterface(interface_mode=watched_mode, group=group)
